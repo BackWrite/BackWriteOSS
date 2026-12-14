@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="228" viewBox="0 0 1200 228" role="img" aria-label="Backwrite Wire Guardrails — AST Reject and Wire PII Masking">
+  <rect width="1200" height="228" rx="10" fill="#050B1D"/>
+  <rect x="1" y="1" width="1198" height="226" rx="10" fill="none" stroke="#1E2D4A"/>
+
+  <!-- Left card: AST Reject -->
+  <rect x="24" y="24" width="564" height="180" rx="8" fill="#0B1326" stroke="#EF4444" stroke-opacity="0.5"/>
+  <circle cx="48" cy="49" r="4.5" fill="#EF4444">
+    <animate attributeName="opacity" values="1;0.3;1" dur="1.5s" repeatCount="indefinite"/>
+  </circle>
+  <text x="62" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#FCA5A5">AST_REJECT · BLOCKED BEFORE EXECUTION (&lt;0.5ms)</text>
+  <rect x="44" y="72" width="524" height="44" rx="8" fill="#070E1E" stroke="#1E2D4A"/>
+  <text x="62" y="99" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#E2E8F0">SQL&gt; DROP TABLE customers CASCADE;</text>
+  <rect x="44" y="130" width="524" height="50" rx="8" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.4)"/>
+  <text x="62" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#FCA5A5">ERROR 42501 [BW_GUARD_DDL_BLOCKED]</text>
+  <text x="62" y="170" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#FECACA">Rule: block_ddl=["DROP","TRUNCATE"] · Prod base untouched</text>
+
+  <!-- Right card: Wire PII Mask -->
+  <rect x="612" y="24" width="564" height="180" rx="8" fill="#0B1326" stroke="#00AA90" stroke-opacity="0.55"/>
+  <circle cx="636" cy="49" r="4.5" fill="#00AA90">
+    <animate attributeName="opacity" values="1;0.3;1" dur="1.5s" repeatCount="indefinite"/>
+  </circle>
+  <text x="650" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#2DD4BF">WIRE_MASK · AES-256-GCM + HMAC BLIND-INDEX (&lt;0.4ms)</text>
+  <rect x="632" y="72" width="524" height="44" rx="8" fill="#070E1E" stroke="#1E2D4A"/>
+  <text x="650" y="99" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#E2E8F0">SQL&gt; SELECT email, ssn FROM users WHERE email = 'j@acme.io';</text>
+  <rect x="632" y="130" width="524" height="50" rx="8" fill="rgba(0,170,144,0.12)" stroke="rgba(0,170,144,0.4)"/>
+  <text x="650" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#2DD4BF">Rewritten: WHERE email_bidx = 'bidx:7f4c9a21e0a9'</text>
+  <text x="650" y="170" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#99F6E4">Wire stream: j***@acme.io · ***-**-6789 · 0 raw PII leaked</text>
+</svg>

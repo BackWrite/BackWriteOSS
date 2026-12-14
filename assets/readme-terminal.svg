@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="278" viewBox="0 0 1200 278" role="img" aria-label="Backwrite OSS Terminal Quickstart">
+  <rect width="1200" height="278" rx="10" fill="#0B1326" stroke="#1E2D4A"/>
+  <circle cx="26" cy="24" r="5" fill="#EF4444" opacity="0.85"/>
+  <circle cx="44" cy="24" r="5" fill="#F59E0B" opacity="0.85"/>
+  <circle cx="62" cy="24" r="5" fill="#00AA90"/>
+  <text x="82" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#94A3B8">zsh · backwrite oss (localhost · 0 bytes egress · zero docker)</text>
+  <line x1="0" y1="44" x2="1200" y2="44" stroke="#1E2D4A"/>
+
+  <text x="28" y="80" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" fill="#2DD4BF">$ backwrite engine up --name app-db --engine postgres@19 --port 5432</text>
+  <text x="28" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" fill="#E2E8F0">$ backwrite branch create agent-auth --from main --mask-pii</text>
+  <text x="28" y="140" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" fill="#E2E8F0">$ backwrite stage --ddl &amp;&amp; backwrite commit -m "feat: add oauth_tokens index"</text>
+  <text x="28" y="170" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" fill="#E2E8F0">$ backwrite pr open --checks lock,pii,dry-run,shadow</text>
+  <text x="28" y="206" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#10B981">✓ CoW branch ready in 0.8s (reflink) · AST guardrails active · 4/4 DB CI checks passed</text>
+  <text x="28" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#94A3B8">  Promote to Supabase / Neon / RDS / local prod:  backwrite pr promote #14</text>
+  <rect x="640" y="222" width="9" height="18" fill="#00AA90">
+    <animate attributeName="opacity" values="1;0;1" dur="1s" repeatCount="indefinite"/>
+  </rect>
+</svg>

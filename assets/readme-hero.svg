@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="368" viewBox="0 0 1200 368" role="img" aria-label="Backwrite OSS — Agent-safe databases, inside your own walls">
+  <defs>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="rgba(45,212,191,0.065)" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="glow" cx="76%" cy="24%" r="54%">
+      <stop offset="0%" stop-color="#00AA90" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#050B1D" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="368" rx="10" fill="#050B1D"/>
+  <rect width="1200" height="368" rx="10" fill="url(#grid)"/>
+  <rect width="1200" height="368" rx="10" fill="url(#glow)"/>
+  <rect x="0" y="0" width="1200" height="4" rx="2" fill="#00AA90"/>
+
+  <!-- Backwrite Official Vector Mark -->
+  <g transform="translate(48,44) scale(0.16)">
+    <g transform="translate(0,390) scale(0.1,-0.1)">
+      <path d="M298 2480 c-49 -15 -96 -50 -111 -83 -21 -44 -28 -463 -9 -518 14 -41 55 -83 95 -98 40 -15 2654 -15 2694 0 73 27 123 109 123 204 0 215 -170 422 -400 486 -35 10 -312 13 -1205 15 -638 2 -1172 -1 -1187 -6z M585 1586 c-36 -15 -82 -67 -91 -100 -3 -12 -4 -119 -2 -238 3 -246 5 -253 88 -295 l44 -23 1113 0 c1110 0 1112 0 1169 21 102 38 166 122 187 244 28 162 -85 333 -254 386 -58 18 -106 19 -1142 19 -877 -1 -1088 -3 -1112 -14z M1040 773 c-35 -13 -72 -47 -90 -83 -18 -35 -20 -60 -20 -233 0 -185 1 -196 23 -228 12 -18 38 -44 56 -56 l34 -23 611 0 c669 0 677 1 781 59 67 37 157 144 179 213 50 157 19 284 -84 336 l-44 22 -716 -1 c-393 0 -722 -3 -730 -6z" fill="#F8FAFC"/>
+      <path d="M1284 3592 c-88 -81 -204 -187 -257 -235 -85 -78 -97 -93 -97 -122 0 -27 10 -42 62 -90 33 -31 149 -140 255 -241 159 -150 200 -184 223 -184 51 0 60 27 60 182 l0 138 449 0 c491 0 559 -5 688 -52 214 -77 420 -287 521 -531 96 -229 84 -516 -29 -709 l-28 -46 68 -60 c71 -64 164 -187 184 -248 l13 -36 36 39 c171 190 267 478 255 768 -8 203 -53 380 -142 560 -154 309 -457 577 -770 679 -178 58 -180 58 -732 63 l-513 5 0 112 c0 126 -11 156 -58 156 -21 0 -64 -34 -188 -148z" fill="#00AA90"/>
+    </g>
+  </g>
+  <text x="122" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="42" font-weight="800" fill="#F8FAFC">Backwrite</text>
+  <rect x="336" y="62" width="70" height="28" rx="6" fill="#062528" stroke="#00AA90"/>
+  <text x="371" y="81" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#2DD4BF">OSS</text>
+
+  <text x="48" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#F8FAFC">Agent-safe databases, inside your own walls.</text>
+  <text x="48" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#2DD4BF">~20 MB static Rust · Zero Docker · 8 DB Engines · AST DDL Guardrails · AES-256-GCM PII</text>
+
+  <!-- Animated command pill -->
+  <rect x="48" y="226" width="528" height="48" rx="8" fill="#0B1528" stroke="#1E2D4A" stroke-width="1.5"/>
+  <text x="68" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="700" fill="#2DD4BF">&gt; curl -fsSL https://backwrite.dev/install.sh | sh</text>
+  <rect x="530" y="241" width="9" height="19" fill="#00AA90">
+    <animate attributeName="opacity" values="1;0;1" dur="1.05s" repeatCount="indefinite"/>
+  </rect>
+
+  <!-- Bottom badges -->
+  <rect x="48" y="294" width="134" height="34" rx="8" fill="#0B1528" stroke="#1E2D4A"/>
+  <text x="115" y="316" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#CBD5E1">Apache-2.0</text>
+  <rect x="194" y="294" width="138" height="34" rx="8" fill="#0B1528" stroke="#1E2D4A"/>
+  <text x="263" y="316" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#CBD5E1">0 Bytes Egress</text>
+  <rect x="344" y="294" width="120" height="34" rx="8" fill="#0B1528" stroke="#1E2D4A"/>
+  <text x="404" y="316" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#CBD5E1">35+ MCP Tools</text>
+  <rect x="476" y="294" width="100" height="34" rx="8" fill="#062528" stroke="#00AA90"/>
+  <text x="526" y="316" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#2DD4BF">Air-Gap</text>
+
+  <!-- Right animated topology window -->
+  <rect x="640" y="34" width="516" height="300" rx="10" fill="#0B1326" stroke="#1E2D4A" stroke-width="1.5"/>
+  <circle cx="662" cy="54" r="5" fill="#EF4444" opacity="0.85"/>
+  <circle cx="680" cy="54" r="5" fill="#F59E0B" opacity="0.85"/>
+  <circle cx="698" cy="54" r="5" fill="#00AA90"/>
+  <text x="716" y="58" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#94A3B8">bw-gateway · zero-docker wire boundary</text>
+  <line x1="640" y1="72" x2="1156" y2="72" stroke="#1E2D4A"/>
+
+  <!-- Nodes -->
+  <rect x="664" y="136" width="100" height="48" rx="8" fill="#131E36" stroke="#334155"/>
+  <text x="714" y="157" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E2E8F0">AI Agents</text>
+  <text x="714" y="174" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">MCP / SQL</text>
+
+  <line x1="764" y1="160" x2="840" y2="160" stroke="#00AA90" stroke-width="2"/>
+  <circle cy="160" r="4.5" fill="#2DD4BF">
+    <animate attributeName="cx" values="766;838;766" dur="2.1s" repeatCount="indefinite"/>
+  </circle>
+
+  <rect x="840" y="124" width="140" height="72" rx="8" fill="#052E2B" stroke="#00AA90" stroke-width="2"/>
+  <text x="910" y="150" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F8FAFC">Rust Proxy</text>
+  <text x="910" y="169" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#2DD4BF">AST &lt;0.5ms</text>
+  <text x="910" y="185" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#2DD4BF">AES-GCM + HMAC</text>
+
+  <line x1="980" y1="146" x2="1032" y2="118" stroke="#00AA90" stroke-width="2"/>
+  <circle r="3.8" fill="#2DD4BF">
+    <animateMotion dur="1.8s" repeatCount="indefinite" path="M980,146 L1032,118"/>
+  </circle>
+  <line x1="980" y1="176" x2="1032" y2="206" stroke="#475569" stroke-width="1.5" stroke-dasharray="4 4"/>
+
+  <rect x="1032" y="94" width="106" height="46" rx="8" fill="#062528" stroke="#00AA90"/>
+  <text x="1085" y="114" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#2DD4BF">CoW Branch</text>
+  <text x="1085" y="130" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">5-15s isolate</text>
+
+  <rect x="1032" y="186" width="106" height="46" rx="8" fill="#111B30" stroke="#24324B"/>
+  <text x="1085" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#94A3B8">Prod Locked</text>
+  <text x="1085" y="222" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">0ms lock</text>
+
+  <!-- Status bar -->
+  <rect x="658" y="272" width="480" height="42" rx="8" fill="#070E1E" stroke="#16223A"/>
+  <text x="676" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#64748B">guardrail:</text>
+  <text x="756" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#F8FAFC">AST_REJECT + WIRE_MASK</text>
+  <text x="1102" y="298" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#2DD4BF">0 bytes out</text>
+  <circle cx="1118" cy="293" r="4.5" fill="#00AA90">
+    <animate attributeName="opacity" values="1;0.3;1" dur="1.6s" repeatCount="indefinite"/>
+  </circle>
+</svg>
