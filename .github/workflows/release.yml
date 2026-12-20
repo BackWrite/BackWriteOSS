@@ -120,16 +120,48 @@ jobs:
         run: |
           brew install zstd
           cargo install wasm-bindgen-cli --locked
-      - name: Build bw-ui & macOS release binary
+      - name: Build bw-ui & macOS Backwrite Studio.app + .dmg
         run: |
           bash crates/bw-ui/build-web.sh
           cargo build --release --target aarch64-apple-darwin -p bw-cli
           ./target/aarch64-apple-darwin/release/bw --version
           ./target/aarch64-apple-darwin/release/bw doctor --json
-          mkdir -p dist dmg-stage
-          cp target/aarch64-apple-darwin/release/bw dmg-stage/bw
+          mkdir -p dist "dmg-stage/Backwrite Studio.app/Contents/MacOS" "dmg-stage/Backwrite Studio.app/Contents/Resources"
+          cp target/aarch64-apple-darwin/release/bw "dmg-stage/Backwrite Studio.app/Contents/Resources/bw"
+          cp packaging/backwrite.svg "dmg-stage/Backwrite Studio.app/Contents/Resources/backwrite.svg"
+          cat <<'EOF' > "dmg-stage/Backwrite Studio.app/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Backwrite Studio</string>
+            <key>CFBundleDisplayName</key><string>Backwrite Studio</string>
+            <key>CFBundleIdentifier</key><string>dev.backwrite.studio</string>
+            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleExecutable</key><string>BackwriteStudio</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+          </dict>
+          </plist>
+          EOF
+          cat <<'EOF' > "dmg-stage/Backwrite Studio.app/Contents/MacOS/BackwriteStudio"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+          if ! curl -fsS http://127.0.0.1:7432/healthz >/dev/null 2>&1; then
+            nohup "$RES/bw" daemon start --port 7432 >/tmp/backwrite-daemon.log 2>&1 &
+            for _ in $(seq 1 40); do
+              curl -fsS http://127.0.0.1:7432/healthz >/dev/null 2>&1 && break
+              sleep 0.25
+            done
+          fi
+          open "http://127.0.0.1:7432/studio/overview"
+          EOF
+          chmod +x "dmg-stage/Backwrite Studio.app/Contents/MacOS/BackwriteStudio"
+          ln -s /Applications dmg-stage/Applications
           tar --zstd -cf dist/backwrite-macos-arm64.tar.zst -C target/aarch64-apple-darwin/release bw
-          hdiutil create -volname "Backwrite OSS" -srcfolder dmg-stage -ov -format UDZO dist/backwrite-macos-arm64.dmg
+          hdiutil create -volname "Backwrite Studio" -srcfolder dmg-stage -ov -format UDZO dist/Backwrite-Studio-macos-arm64.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
@@ -145,18 +177,38 @@ jobs:
           targets: wasm32-unknown-unknown,x86_64-pc-windows-msvc
       - name: Install wasm-bindgen-cli
         run: cargo install wasm-bindgen-cli --locked
-      - name: Build bw-ui & Windows release binary
+      - name: Build bw-ui & Windows Backwrite Studio bundle
         shell: bash
         run: |
           bash crates/bw-ui/build-web.sh
           cargo build --release --target x86_64-pc-windows-msvc -p bw-cli
-          mkdir -p dist
+          mkdir -p dist win-stage
           cp target/x86_64-pc-windows-msvc/release/bw.exe dist/backwrite-windows-x86_64.exe
           ./dist/backwrite-windows-x86_64.exe --version
           ./dist/backwrite-windows-x86_64.exe doctor --json
+          cp target/x86_64-pc-windows-msvc/release/bw.exe win-stage/bw.exe
+          cat <<'EOF' > win-stage/Backwrite-Studio.bat
+          @echo off
+          setlocal
+          set "DIR=%~dp0"
+          start "" /B "%DIR%bw.exe" daemon start --port 7432
+          timeout /t 2 /nobreak >nul
+          where msedge >nul 2>&1 && (
+            start "" msedge --app=http://127.0.0.1:7432/studio/overview
+          ) || (
+            start "" http://127.0.0.1:7432/studio/overview
+          )
+          EOF
+          cat <<'EOF' > win-stage/README.txt
+          Backwrite Studio & CLI for Windows (x86_64)
+          ===========================================
+          1. Double-click Backwrite-Studio.bat to launch the Backwrite Studio Desktop App.
+          2. Run bw.exe in Windows Terminal to open the interactive Multiplayer Terminal Studio (TUI).
+          Docs: https://docs.backwrite.dev | Support: support@backwrite.dev
+          EOF
       - name: Zip Windows release
         shell: pwsh
-        run: Compress-Archive -Path dist/backwrite-windows-x86_64.exe -DestinationPath dist/backwrite-windows-x86_64.zip
+        run: Compress-Archive -Path win-stage\* -DestinationPath dist/Backwrite-Studio-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows

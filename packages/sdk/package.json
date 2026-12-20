@@ -1,11 +1,24 @@
 {
   "name": "@backwrite/sdk",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "description": "Zero-dependency TypeScript/ESM client SDK for the Backwrite agent-safe database control plane",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./src/index.mjs",
   "types": "./src/index.d.ts",
+  "files": [
+    "src"
+  ],
+  "homepage": "https://backwrite.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BackWrite/BackWriteOSS.git",
+    "directory": "packages/sdk"
+  },
+  "bugs": {
+    "url": "https://github.com/BackWrite/BackWriteOSS/issues"
+  },
+  "author": "Backwrite <support@backwrite.dev>",
   "exports": {
     ".": {
       "types": "./src/index.d.ts",

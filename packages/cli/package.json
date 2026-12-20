@@ -1,0 +1,42 @@
+{
+  "name": "@backwrite/cli",
+  "version": "0.8.0",
+  "description": "Backwrite OSS CLI & Antigravity-styled Multiplayer Terminal Studio (TUI) — zero-Docker 8-engine control plane, CoW branching, <0.5ms AST guardrails, and 58-tool MCP integration.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "backwrite": "./bin/backwrite.mjs",
+    "bw": "./bin/backwrite.mjs"
+  },
+  "main": "./bin/backwrite.mjs",
+  "files": [
+    "bin",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "homepage": "https://backwrite.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BackWrite/BackWriteOSS.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/BackWrite/BackWriteOSS/issues"
+  },
+  "keywords": [
+    "backwrite",
+    "cli",
+    "tui",
+    "database",
+    "postgres",
+    "mysql",
+    "sqlite",
+    "duckdb",
+    "branching",
+    "mcp",
+    "agents"
+  ],
+  "author": "Backwrite <support@backwrite.dev>"
+}

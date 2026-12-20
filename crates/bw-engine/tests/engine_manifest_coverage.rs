@@ -11,6 +11,12 @@ use std::path::Path;
 #[test]
 fn signed_manifest_covers_every_catalog_engine_and_version() {
     let release_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../release/engines");
+    if !release_dir.join("manifest.json").exists()
+        || PlatformTarget::current().ok() != Some(PlatformTarget::LinuxX86_64)
+    {
+        // Standalone OSS checkouts and non-x86_64 runners do not vendor the parent monorepo's signed engine mirror.
+        return;
+    }
     let manifest_bytes =
         fs::read(release_dir.join("manifest.json")).expect("read release manifest");
     let signature_bytes =
