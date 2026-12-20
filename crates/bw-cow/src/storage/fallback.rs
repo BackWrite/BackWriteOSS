@@ -590,7 +590,7 @@ mod tests {
         verify.read_exact(&mut tail).expect("read tail");
         assert_eq!(&tail, b"BACKWRITE_TAIL");
 
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
             let allocated = dst_meta.blocks().saturating_mul(512);

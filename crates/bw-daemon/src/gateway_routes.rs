@@ -1205,7 +1205,7 @@ mod tests {
             EngineKind::Clickhouse,
             "default",
             "metrics",
-            "\"default\".\"users\"",
+            "`default`.`users`",
         );
     }
 }

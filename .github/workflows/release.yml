@@ -35,6 +35,10 @@ jobs:
         run: bash crates/bw-ui/build-web.sh
       - name: Build release bw binary
         run: cargo build --release -p bw-cli
+      - name: Smoke-test Linux binary before packaging
+        run: |
+          ./target/release/bw --version
+          ./target/release/bw doctor --json
       - name: Package Linux .rpm
         run: |
           mkdir -p ~/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} dist
@@ -74,6 +78,8 @@ jobs:
         run: |
           mkdir -p pkg/DEBIAN pkg/usr/libexec/backwrite pkg/usr/bin pkg/usr/share/applications pkg/usr/share/icons/hicolor/scalable/apps dist
           install -Dm755 target/release/bw pkg/usr/libexec/backwrite/bw
+          ln -sf ../libexec/backwrite/bw pkg/usr/bin/bw
+          ln -sf ../libexec/backwrite/bw pkg/usr/bin/backwrite
           install -Dm755 packaging/backwrite-studio.sh pkg/usr/bin/backwrite-studio
           install -Dm644 packaging/backwrite.desktop pkg/usr/share/applications/backwrite.desktop
           install -Dm644 packaging/backwrite.svg pkg/usr/share/icons/hicolor/scalable/apps/backwrite.svg
@@ -88,6 +94,7 @@ jobs:
           Description: Backwrite local database control plane desktop app
           EOF
           dpkg-deb --build pkg dist/backwrite_0.1.0_amd64.deb
+          dpkg-deb -I dist/backwrite_0.1.0_amd64.deb
       - name: Package AppImage directory bundle
         run: |
           mkdir -p AppDir/usr/bin AppDir/usr/libexec/backwrite
@@ -117,8 +124,12 @@ jobs:
         run: |
           bash crates/bw-ui/build-web.sh
           cargo build --release --target aarch64-apple-darwin -p bw-cli
-          mkdir -p dist
+          ./target/aarch64-apple-darwin/release/bw --version
+          ./target/aarch64-apple-darwin/release/bw doctor --json
+          mkdir -p dist dmg-stage
+          cp target/aarch64-apple-darwin/release/bw dmg-stage/bw
           tar --zstd -cf dist/backwrite-macos-arm64.tar.zst -C target/aarch64-apple-darwin/release bw
+          hdiutil create -volname "Backwrite OSS" -srcfolder dmg-stage -ov -format UDZO dist/backwrite-macos-arm64.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
@@ -141,6 +152,8 @@ jobs:
           cargo build --release --target x86_64-pc-windows-msvc -p bw-cli
           mkdir -p dist
           cp target/x86_64-pc-windows-msvc/release/bw.exe dist/backwrite-windows-x86_64.exe
+          ./dist/backwrite-windows-x86_64.exe --version
+          ./dist/backwrite-windows-x86_64.exe doctor --json
       - name: Zip Windows release
         shell: pwsh
         run: Compress-Archive -Path dist/backwrite-windows-x86_64.exe -DestinationPath dist/backwrite-windows-x86_64.zip
@@ -166,5 +179,33 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: Backwrite OSS ${{ github.event.inputs.tag || github.ref_name }}
+          make_latest: true
           generate_release_notes: true
+          body: |
+            ## Backwrite OSS ${{ github.event.inputs.tag || github.ref_name }}
+
+            Zero-Docker, agent-safe database control plane with Copy-on-Write branching, `<0.5 ms` wire-level AST guardrails, AES-256-GCM PII masking, an interactive Terminal Studio (`bw tui`), Backwrite Studio desktop app, and a 58-tool `@backwrite/mcp` control plane.
+
+            ### Quick Install (Linux & macOS)
+            ```bash
+            curl -fsSL https://backwrite.dev/install | sh
+            ```
+
+            ### What's Included in This Release
+            - **Linux x86_64:** `.rpm` (Fedora / RHEL / openSUSE), `.deb` (Ubuntu / Debian), `.AppImage`, and `.tar.zst` archive
+            - **macOS (Apple Silicon arm64):** `.dmg` and `.tar.zst` archive
+            - **Windows x86_64:** native `.exe` and `.zip` archive
+            - **Integrity:** `SHA256SUMS.txt` covering every release binary and package
+
+            ### Highlights
+            - **8 Supported Database Engines (24 Pinned Versions):** PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, Valkey, MongoDB, and ClickHouse
+            - **Interactive Terminal Studio:** Run `bw tui` for live TrueColor dashboard, slash commands (`/overview`, `/databases`, `/branches`, `/snapshots`, `/guard`, `/agents`, `/mcp`, `/audit`), and direct SQL AST inspection
+            - **Agents & MCP Control Plane:** 6-tab control plane in Backwrite Studio + 58 MCP tools for Claude Code, Cursor, Codex, and Antigravity
+            - **Support & Security:** [support@backwrite.dev](mailto:support@backwrite.dev)
+
+            ### Verify Checksums
+            ```bash
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            ```
           files: artifacts/*

@@ -123,7 +123,7 @@ mod tests {
             "analytics_test",
         ])
         .unwrap();
-        let crate::Commands::Snapshot(args) = parsed.command else {
+        let Some(crate::Commands::Snapshot(args)) = parsed.command else {
             panic!("snapshot namespace");
         };
         assert_eq!(args.instance, "analytics_test");
@@ -132,14 +132,14 @@ mod tests {
         );
         let inspected =
             crate::Cli::try_parse_from(["bw", "snapshot", "inspect", "snap-test"]).unwrap();
-        let crate::Commands::Snapshot(args) = inspected.command else {
+        let Some(crate::Commands::Snapshot(args)) = inspected.command else {
             panic!("snapshot namespace");
         };
         assert!(matches!(args.action, SnapshotCommand::Inspect{snapshot} if snapshot=="snap-test"));
         let parsed =
             crate::Cli::try_parse_from(["bw", "snapshot", "restore", "snap-test", "restored"])
                 .unwrap();
-        let crate::Commands::Snapshot(args) = parsed.command else {
+        let Some(crate::Commands::Snapshot(args)) = parsed.command else {
             panic!("snapshot namespace");
         };
         assert!(matches!(args.action, SnapshotCommand::Clone { .. }));

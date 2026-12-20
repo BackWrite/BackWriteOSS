@@ -509,6 +509,10 @@ impl QuiesceJournal {
         instance: Option<&str>,
         verify: impl Fn(&QuiesceIntentRecord) -> CowResult<Option<String>>,
     ) -> CowResult<Vec<RecoveryFinding>> {
+        static RECOVERY_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _recovery_guard = RECOVERY_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut findings = Vec::new();
         for entry in self.entries()? {
             let id = entry

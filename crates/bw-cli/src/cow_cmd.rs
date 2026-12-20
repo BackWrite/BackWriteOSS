@@ -1567,14 +1567,14 @@ mod quiesce_intent_cli_tests {
         ])
         .unwrap();
         match cli.command {
-            crate::Commands::QuiesceIntent {
+            Some(crate::Commands::QuiesceIntent {
                 action:
                     QuiesceIntentCommands::Resolve {
                         intent_id,
                         confirm_released,
                         abandon,
                     },
-            } => {
+            }) => {
                 assert_eq!(intent_id, "d4f6f4a1-6b1e-4c66-9a4e-2f0f0d7b3c11");
                 assert!(confirm_released);
                 assert!(!abandon);
@@ -1650,7 +1650,7 @@ mod pii_cli_tests {
         ])
         .unwrap();
         match cli.command {
-            crate::Commands::Branch {
+            Some(crate::Commands::Branch {
                 action:
                     BranchCommands::ScrubPii {
                         name,
@@ -1658,7 +1658,7 @@ mod pii_cli_tests {
                         columns,
                         ..
                     },
-            } => {
+            }) => {
                 assert_eq!(name, "work");
                 assert_eq!(database, "app_test");
                 assert_eq!(columns, ["people.email", "people.phone"]);
@@ -1694,9 +1694,9 @@ mod branch_creation_flag_tests {
             "--no-auto-fk",
         ])
         .unwrap();
-        let crate::Commands::Branch {
+        let Some(crate::Commands::Branch {
             action: BranchCommands::Create { safety, .. },
-        } = cli.command
+        }) = cli.command
         else {
             panic!("branch create");
         };

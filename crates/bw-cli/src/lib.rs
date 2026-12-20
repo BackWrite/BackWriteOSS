@@ -19,6 +19,7 @@ mod multiplayer_cmd;
 mod paths_cmd;
 mod snapshot_cmd;
 mod trust_cmd;
+mod tui_cmd;
 mod upgrade_cmd;
 mod wire_cmd;
 
@@ -54,7 +55,7 @@ struct Cli {
     json: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -190,6 +191,21 @@ enum Commands {
     Harness {
         #[command(subcommand)]
         action: HarnessCommands,
+    },
+
+    /// Launch the interactive Backwrite V2 Terminal Studio (TUI).
+    Tui {
+        /// Active database instance name (defaults to first local instance).
+        #[arg(long)]
+        instance: Option<String>,
+
+        /// Active branch name.
+        #[arg(long, default_value = "main")]
+        branch: String,
+
+        /// Local daemon URL for live Agents & MCP inspection.
+        #[arg(long, default_value = "http://127.0.0.1:7432")]
+        daemon: String,
     },
 
     /// Run workspace diagnostics across engines, storage, gateway keyring, and harnesses.
@@ -430,7 +446,13 @@ fn exit_code_for_error(err: &anyhow::Error) -> u8 {
 async fn run(cli: Cli) -> Result<()> {
     let mgr = EngineManager::default_oss()?;
 
-    match cli.command {
+    let command = cli.command.unwrap_or(Commands::Tui {
+        instance: None,
+        branch: "main".to_string(),
+        daemon: "http://127.0.0.1:7432".to_string(),
+    });
+
+    match command {
         Commands::Trust { action } => trust_cmd::run(action)?,
         Commands::Engine { action } => match action {
             EngineCommands::Catalog { engine } => {
@@ -816,6 +838,21 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Harness { action } => {
             handle_harness(mgr.home(), action, cli.json)?;
+        }
+        Commands::Tui {
+            instance,
+            branch,
+            daemon,
+        } => {
+            tui_cmd::run_tui(
+                &mgr,
+                tui_cmd::TuiOptions {
+                    instance,
+                    branch,
+                    daemon_url: daemon,
+                },
+            )
+            .await?;
         }
         Commands::Doctor => {
             let report = serde_json::json!({
