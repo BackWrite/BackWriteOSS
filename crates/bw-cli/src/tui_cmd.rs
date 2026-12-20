@@ -419,6 +419,63 @@ pub fn render_table_ascii(headers: &[&str], rows: &[Vec<String>]) -> String {
     out.join("\n")
 }
 
+const BACKWRITE_LOGO_PIXELS: [&str; 12] = [
+    ".....T..........",
+    "....TTTTTTTTTT..",
+    ".....T......TTT.",
+    ".............TT.",
+    ".WWWWWWWWWW..TT.",
+    ".WWWWWWWWWW..TT.",
+    ".............TT.",
+    "..WWWWWWWWW.TT..",
+    "..WWWWWWWWW.....",
+    "................",
+    "....WWWWWWW.....",
+    "....WWWWWWW.....",
+];
+
+fn render_backwrite_pixel_logo() -> Vec<String> {
+    let t_fg = "\x1b[38;2;16;185;129m";
+    let w_fg = "\x1b[38;2;241;245;249m";
+    let t_bg = "\x1b[48;2;16;185;129m";
+    let w_bg = "\x1b[48;2;241;245;249m";
+    let mut lines = Vec::with_capacity(6);
+    for y in (0..BACKWRITE_LOGO_PIXELS.len()).step_by(2) {
+        let mut row = String::new();
+        for (t, b) in BACKWRITE_LOGO_PIXELS[y]
+            .bytes()
+            .zip(BACKWRITE_LOGO_PIXELS[y + 1].bytes())
+        {
+            match (t, b) {
+                (b'.', b'.') => row.push(' '),
+                (a, c) if a == c => {
+                    row.push_str(if a == b'T' { t_fg } else { w_fg });
+                    row.push('█');
+                    row.push_str(RESET);
+                }
+                (a, b'.') => {
+                    row.push_str(if a == b'T' { t_fg } else { w_fg });
+                    row.push('▀');
+                    row.push_str(RESET);
+                }
+                (b'.', c) => {
+                    row.push_str(if c == b'T' { t_fg } else { w_fg });
+                    row.push('▄');
+                    row.push_str(RESET);
+                }
+                (a, c) => {
+                    row.push_str(if a == b'T' { t_fg } else { w_fg });
+                    row.push_str(if c == b'T' { t_bg } else { w_bg });
+                    row.push('▀');
+                    row.push_str(RESET);
+                }
+            }
+        }
+        lines.push(row);
+    }
+    lines
+}
+
 fn render_header(
     instance: &str,
     branch: &str,
@@ -428,49 +485,48 @@ fn render_header(
     home: &Path,
     mp: &TuiMultiplayerState,
 ) {
-    let b0 = "\x1b[38;2;0;245;196m";
-    let b1 = "\x1b[38;2;0;224;184m";
-    let b2 = "\x1b[38;2;6;188;210m";
-    let b3 = "\x1b[38;2;34;160;236m";
-    let b4 = "\x1b[38;2;59;130;246m";
-    let b5 = "\x1b[38;2;79;112;244m";
-    let b6 = "\x1b[38;2;124;96;246m";
+    let logo = render_backwrite_pixel_logo();
+    let dark_ink = "\x1b[38;2;9;14;26m";
+    let bg_teal = "\x1b[48;2;16;185;129m";
+    let bg_amber = "\x1b[48;2;246;187;92m";
+    let bg_cyan = "\x1b[48;2;56;189;248m";
+    let bg_slate = "\x1b[48;2;30;41;59m";
 
     let active_agents = mp.agents.iter().filter(|a| a.status == "active").count();
     let open_tasks = mp.tasks.iter().filter(|t| t.status != "DONE").count();
     let daemon_pill = if daemon_online {
-        format!("{BOLD_TEAL}● Daemon LIVE{RESET} {DIM}({daemon_url}){RESET}")
+        format!("{bg_teal}{dark_ink}{BOLD} ● LIVE {RESET} {DIM}{daemon_url}{RESET}")
     } else {
-        format!("{BOLD_AMBER}○ Daemon idle{RESET} {DIM}(bw daemon start){RESET}")
+        format!("{bg_amber}{dark_ink}{BOLD} ○ IDLE {RESET} {DIM}bw daemon start{RESET}")
     };
 
+    let info = [
+        format!(
+            "{BOLD_TEAL}Backwrite CLI v{}{RESET} {bg_slate}{SLATE} OSS {RESET} {bg_cyan}{dark_ink}{BOLD} MULTIPLAYER {RESET}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        format!(
+            "{SLATE}Database:{RESET} {BOLD}{instance}{RESET} {DIM}({engine_label}){RESET}  {TEAL}● {branch}{RESET}"
+        ),
+        format!(
+            "{BOLD_PURPLE}⚡ Agents:{RESET} {active_agents} active  {AMBER}•{RESET}  {BOLD_TEAL}Tasks:{RESET} {open_tasks} open"
+        ),
+        daemon_pill,
+        format!("{DIM}Home: {}{RESET}", home.display()),
+        format!("{DIM}8 Engines · CoW Branches · <0.5ms AST Fence · 58 MCP Tools{RESET}"),
+    ];
+
     println!();
-    println!("  {b0}████████████{RESET}      ");
-    println!(
-        "  {b1}████{RESET}      {b1}████{RESET}    {BOLD_BLUE}Backwrite OSS v{}{RESET} {DIM}· Antigravity-Grade Terminal Studio{RESET}",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!(
-        "  {b2}████{RESET}      {b2}████{RESET}    {SLATE}Workspace:{RESET} {BOLD}{instance}{RESET} {DIM}({engine_label}){RESET}  {TEAL}● {branch}{RESET}"
-    );
-    println!(
-        "  {b3}████████████{RESET}      {BOLD_PURPLE}⚡ Multiplayer:{RESET} {active_agents} active agent(s) · {open_tasks} open task(s)"
-    );
-    println!("  {b4}████{RESET}      {b4}████{RESET}    {daemon_pill}");
-    println!(
-        "  {b5}████{RESET}      {b5}████{RESET}    {DIM}Home: {}{RESET}",
-        home.display()
-    );
-    println!("  {b6}████████████{RESET}      ");
+    for (idx, logo_line) in logo.iter().enumerate() {
+        let right = info.get(idx).map(String::as_str).unwrap_or("");
+        println!("  {logo_line}    {right}");
+    }
     println!();
     println!(
-        "  {AMBER}│{RESET} {BOLD}8 Engines · CoW Branches · <0.5ms AST Fence · 58 MCP Tools · Multiplayer Agents{RESET}"
+        "  {TEAL}│{RESET} {SLATE}Run /multiplayer, /todos, /rules, /sql, /branches, /snapshots, or type SQL directly.{RESET}"
     );
     println!(
-        "  {AMBER}│{RESET} {SLATE}Run /multiplayer, /todos, /rules, /sql, /branches, /snapshots, or enter SQL directly.{RESET}"
-    );
-    println!(
-        "  {AMBER}│{RESET} {DIM}? for shortcuts · /use <db> · /checkout <branch> · q to quit{RESET}"
+        "  {TEAL}│{RESET} {DIM}? for shortcuts · /use <db> · /checkout <branch> · q to quit{RESET}"
     );
 }
 

@@ -890,6 +890,14 @@ mod tests {
 
     #[test]
     fn merge_replays_onto_a_real_duckdb_file() {
+        let has_duckdb = std::process::Command::new("python3")
+            .args(["-c", "import duckdb"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_duckdb {
+            return;
+        }
         let tmp = tempfile::tempdir().expect("tempdir");
         let base = tmp.path().join("base.duckdb");
         duckdb_exec(
