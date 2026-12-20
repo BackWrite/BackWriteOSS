@@ -1761,7 +1761,15 @@ async fn create_branch(
     opts.safety = safety;
 
     let rec = cow.create_branch(&opts).await?;
-    if let Err(error) = cow.wake_branch(&instance, &rec.name).await {
+    let mut wake_result = cow.wake_branch(&instance, &rec.name).await;
+    for _ in 0..3 {
+        if !matches!(wake_result, Err(bw_cow::CowError::BranchLocked { .. })) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wake_result = cow.wake_branch(&instance, &rec.name).await;
+    }
+    if let Err(error) = wake_result {
         let _ = cow.delete_branch(&instance, &rec.name, true).await;
         return Err(error.into());
     }

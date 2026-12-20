@@ -120,14 +120,15 @@ jobs:
         run: |
           brew install zstd
           cargo install wasm-bindgen-cli --locked
-      - name: Build bw-ui & macOS Backwrite Studio.app + .dmg
+      - name: Build bw-ui & macOS Backwrite Studio.app (native WKWebView) + .dmg
         run: |
           bash crates/bw-ui/build-web.sh
-          cargo build --release --target aarch64-apple-darwin -p bw-cli --bins
+          cargo build --release --target aarch64-apple-darwin -p bw-cli --bin bw
           ./target/aarch64-apple-darwin/release/bw --version
           ./target/aarch64-apple-darwin/release/bw doctor --json
+          cargo build --manifest-path desktop/Cargo.toml --release --target aarch64-apple-darwin
           mkdir -p dist "dmg-stage/Backwrite Studio.app/Contents/MacOS" "dmg-stage/Backwrite Studio.app/Contents/Resources"
-          cp target/aarch64-apple-darwin/release/backwrite-studio "dmg-stage/Backwrite Studio.app/Contents/MacOS/BackwriteStudio"
+          cp desktop/target/aarch64-apple-darwin/release/backwrite-studio "dmg-stage/Backwrite Studio.app/Contents/MacOS/BackwriteStudio"
           cp target/aarch64-apple-darwin/release/bw "dmg-stage/Backwrite Studio.app/Contents/Resources/bw"
           cp packaging/backwrite.svg "dmg-stage/Backwrite Studio.app/Contents/Resources/backwrite.svg"
           cat <<'EOF' > "dmg-stage/Backwrite Studio.app/Contents/Info.plist"
@@ -165,17 +166,20 @@ jobs:
           targets: wasm32-unknown-unknown,x86_64-pc-windows-msvc
       - name: Install wasm-bindgen-cli
         run: cargo install wasm-bindgen-cli --locked
-      - name: Build bw-ui & Windows Backwrite Studio native .exe
+      - name: Build bw-ui & Windows Backwrite Studio self-contained WebView2 .exe
         shell: bash
         run: |
           bash crates/bw-ui/build-web.sh
-          cargo build --release --target x86_64-pc-windows-msvc -p bw-cli --bins
+          cargo build --release --target x86_64-pc-windows-msvc -p bw-cli --bin bw
+          BW_ABS="$(pwd -W)/target/x86_64-pc-windows-msvc/release/bw.exe"
+          BW_EMBED_BW="$BW_ABS" cargo build --manifest-path desktop/Cargo.toml --release --features embed-bw --target x86_64-pc-windows-msvc
           mkdir -p dist win-stage
+          cp desktop/target/x86_64-pc-windows-msvc/release/backwrite-studio.exe dist/Backwrite-Studio-windows-x86_64.exe
+          cp desktop/target/x86_64-pc-windows-msvc/release/backwrite-studio.exe win-stage/Backwrite-Studio.exe
           cp target/x86_64-pc-windows-msvc/release/bw.exe win-stage/bw.exe
-          cp target/x86_64-pc-windows-msvc/release/backwrite-studio.exe win-stage/Backwrite-Studio.exe
-          cp target/x86_64-pc-windows-msvc/release/backwrite-studio.exe dist/Backwrite-Studio-windows-x86_64.exe
           ./win-stage/bw.exe --version
           ./win-stage/bw.exe doctor --json
+          ls -lh dist/Backwrite-Studio-windows-x86_64.exe
       - name: Zip Windows Desktop App bundle
         shell: pwsh
         run: Compress-Archive -Path win-stage\* -DestinationPath dist/Backwrite-Studio-windows-x86_64.zip

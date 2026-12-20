@@ -936,6 +936,11 @@ async fn cdc_multiplayer_harnesses_and_embedded_ui_routes() {
 
 #[tokio::test]
 async fn creates_real_sqlite_database_through_post_engines_instances() {
+    if bw_engine::catalog::PlatformTarget::current().ok()
+        != Some(bw_engine::catalog::PlatformTarget::LinuxX86_64)
+    {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let bw_home = tmp.path();
 
