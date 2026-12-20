@@ -1,0 +1,21 @@
+[package]
+name = "bw-migrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Migration ledger, dry-run, apply, rollback and drift verify for Backwrite"
+
+[dependencies]
+bw-ast = { path = "../bw-ast" }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+# Supply-chain and license compliance policy for Backwrite OSS (Apache-2.0).
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Transitive advisories without drop-in semver patches in current dependency graph
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2025-0134",
+    "RUSTSEC-2026-0459",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0620",
+    "RUSTSEC-2026-0649",
+    "RUSTSEC-2026-0650",
+    "RUSTSEC-2026-0659",
+]
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    "OpenSSL",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

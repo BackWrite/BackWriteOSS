@@ -1,0 +1,26 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic catalog manifest and engine driver scaffold generators for Backwrite"
+
+[dependencies]
+bw-trust = { path = "../crates/bw-trust" }
+ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
+hex.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+tempfile.workspace = true
+walkdir.workspace = true
+url.workspace = true
+flate2.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+anyhow = { workspace = true }
+bw-engine = { path = "../crates/bw-engine" }
+clap = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }
+zstd = { workspace = true }

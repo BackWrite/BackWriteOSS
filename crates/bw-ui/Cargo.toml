@@ -1,0 +1,23 @@
+[package]
+name = "bw-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Lightweight pure-Rust Dioxus Studio UI for Backwrite OSS."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json.workspace = true
+chrono.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dioxus = { version = "0.7.10", default-features = false, features = ["web", "minimal"] }
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Storage", "Window", "Location", "History", "Navigator", "Clipboard", "Document", "Element", "DomRect", "HtmlElement", "HtmlAnchorElement", "HtmlTextAreaElement", "console"] }

@@ -1,0 +1,15 @@
+#!/usr/bin/env sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+MSG_FILE="$1"
+
+grep -qE "^(feat|fix|chore|docs|test|refactor|perf|ci)(\([a-z0-9_-]+\))?: .+" "$MSG_FILE" || {
+  echo "Error: Commit message must follow Conventional Commits (e.g., feat(engine): add postgres driver)"
+  exit 1
+}
+
+grep -q "^Signed-off-by: " "$MSG_FILE" || {
+  echo "Error: Missing DCO sign-off. Re-run with 'git commit -s'."
+  exit 1
+}

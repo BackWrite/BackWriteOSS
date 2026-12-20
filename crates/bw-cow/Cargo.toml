@@ -1,0 +1,39 @@
+[package]
+name = "bw-cow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Copy-on-Write database branching, 8-engine quiesce adapters, 4-mode external importer, and 4-stage Prod Reconstruct"
+
+[dependencies]
+tempfile.workspace = true
+async-trait = { workspace = true }
+bw-engine = { path = "../bw-engine" }
+bw-gateway = { path = "../bw-gateway" }
+bw-trust = { path = "../bw-trust" }
+base64.workspace = true
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-rustls = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
+tempfile = { workspace = true }

@@ -1,0 +1,48 @@
+[package]
+name = "bw-cli"
+default-run = "bw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Backwrite native CLI — zero-Docker local and air-gapped database control plane"
+
+[[bin]]
+name = "bw"
+path = "src/main.rs"
+
+[[bin]]
+name = "backwrite"
+path = "src/legacy_main.rs"
+
+[dependencies]
+bw-upgrade = { path = "../bw-upgrade" }
+bw-backup = { path = "../bw-backup" }
+serde_yaml = { workspace = true }
+bw-wire = { path = "../bw-wire" }
+bw-mask = { path = "../bw-mask" }
+bw-trust = { path = "../bw-trust" }
+anyhow = { workspace = true }
+base64 = { workspace = true }
+ring = { workspace = true }
+bw-cdc = { path = "../bw-cdc" }
+bw-ast = { path = "../bw-ast" }
+bw-cow = { path = "../bw-cow" }
+bw-daemon = { path = "../bw-daemon" }
+bw-engine = { path = "../bw-engine" }
+bw-migrate = { path = "../bw-migrate" }
+bw-gateway = { path = "../bw-gateway" }
+bw-git = { path = "../bw-git" }
+bw-harnesses = { path = "../bw-harnesses" }
+bw-multiplayer = { path = "../bw-multiplayer" }
+chrono = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,30 @@
+[package]
+name = "bw-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Database-native change capture, deterministic schema diffing, immutable changeset DAG, automated DB CI checks, and real-time promotion for Backwrite"
+
+[dependencies]
+async-trait = { workspace = true }
+bw-cow = { path = "../bw-cow" }
+bw-engine = { path = "../bw-engine" }
+bw-gateway = { path = "../bw-gateway" }
+chrono = { workspace = true }
+hex = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true, features = ["hooks"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

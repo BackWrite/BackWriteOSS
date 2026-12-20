@@ -1,0 +1,23 @@
+[package]
+name = "bw-multiplayer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Multiplayer coding/ops agent branch & table locks, NATS event bus, atomic handoffs, and encrypted shared agent memory for Backwrite"
+
+[dependencies]
+bw-gateway = { path = "../bw-gateway" }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

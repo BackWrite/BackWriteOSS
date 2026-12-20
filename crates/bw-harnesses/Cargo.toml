@@ -1,0 +1,29 @@
+[package]
+name = "bw-harnesses"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Built-in lightweight air-gapped test harnesses for Backwrite (Mailpit/SMTP, Webhook Sink & Replay, SMS/OTP, S3 Stub, Synthetic PII Seeder, Local JWT/OIDC, HTTP Cassette, Shadow Query Replayer)"
+
+[dependencies]
+base64 = { workspace = true }
+bw-gateway = { path = "../bw-gateway" }
+chrono = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

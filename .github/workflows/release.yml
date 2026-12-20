@@ -1,0 +1,170 @@
+name: Release Backwrite OSS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-rpm:
+    name: Linux x86_64 (.rpm + .tar.zst)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install build & RPM packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm zstd pkg-config libssl-dev
+          cargo install wasm-bindgen-cli --locked
+      - name: Build embedded bw-ui WASM bundle
+        run: bash crates/bw-ui/build-web.sh
+      - name: Build release bw binary
+        run: cargo build --release -p bw-cli
+      - name: Package Linux .rpm
+        run: |
+          mkdir -p ~/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS} dist
+          cp target/release/bw ~/rpmbuild/SOURCES/bw
+          cp packaging/backwrite-studio.sh ~/rpmbuild/SOURCES/backwrite-studio.sh
+          cp packaging/backwrite.desktop ~/rpmbuild/SOURCES/backwrite.desktop
+          cp packaging/backwrite.svg ~/rpmbuild/SOURCES/backwrite.svg
+          cp packaging/backwrite.spec ~/rpmbuild/SPECS/backwrite.spec
+          rpmbuild -bb ~/rpmbuild/SPECS/backwrite.spec
+          cp ~/rpmbuild/RPMS/x86_64/*.rpm dist/
+      - name: Package Linux x86_64 .tar.zst
+        run: |
+          tar --zstd -cf dist/backwrite-linux-x86_64.tar.zst -C target/release bw
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-rpm
+          path: dist/*
+
+  build-linux-deb-appimage:
+    name: Linux x86_64 (.deb + AppImage)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev zstd pkg-config libssl-dev
+          cargo install wasm-bindgen-cli --locked
+      - name: Build bw-ui & release bw
+        run: |
+          bash crates/bw-ui/build-web.sh
+          cargo build --release -p bw-cli
+      - name: Package .deb
+        run: |
+          mkdir -p pkg/DEBIAN pkg/usr/libexec/backwrite pkg/usr/bin pkg/usr/share/applications pkg/usr/share/icons/hicolor/scalable/apps dist
+          install -Dm755 target/release/bw pkg/usr/libexec/backwrite/bw
+          install -Dm755 packaging/backwrite-studio.sh pkg/usr/bin/backwrite-studio
+          install -Dm644 packaging/backwrite.desktop pkg/usr/share/applications/backwrite.desktop
+          install -Dm644 packaging/backwrite.svg pkg/usr/share/icons/hicolor/scalable/apps/backwrite.svg
+          cat <<'EOF' > pkg/DEBIAN/control
+          Package: backwrite
+          Version: 0.1.0
+          Section: database
+          Priority: optional
+          Architecture: amd64
+          Depends: python3, python3-gi, python3-cairo, libgtk-3-0, libwebkit2gtk-4.1-0
+          Maintainer: Backwrite <support@backwrite.dev>
+          Description: Backwrite local database control plane desktop app
+          EOF
+          dpkg-deb --build pkg dist/backwrite_0.1.0_amd64.deb
+      - name: Package AppImage directory bundle
+        run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/libexec/backwrite
+          install -Dm755 target/release/bw AppDir/usr/libexec/backwrite/bw
+          install -Dm755 packaging/backwrite-studio.sh AppDir/AppRun
+          install -Dm644 packaging/backwrite.desktop AppDir/backwrite.desktop
+          install -Dm644 packaging/backwrite.svg AppDir/backwrite.svg
+          tar --zstd -cf dist/backwrite-linux-x86_64-appdir.tar.zst AppDir
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-deb
+          path: dist/*
+
+  build-macos:
+    name: macOS (Apple Silicon arm64 .dmg + .tar.zst)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,aarch64-apple-darwin
+      - name: Install wasm-bindgen-cli & zstd
+        run: |
+          brew install zstd
+          cargo install wasm-bindgen-cli --locked
+      - name: Build bw-ui & macOS release binary
+        run: |
+          bash crates/bw-ui/build-web.sh
+          cargo build --release --target aarch64-apple-darwin -p bw-cli
+          mkdir -p dist
+          tar --zstd -cf dist/backwrite-macos-arm64.tar.zst -C target/aarch64-apple-darwin/release bw
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+
+  build-windows:
+    name: Windows x86_64 (.exe + .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,x86_64-pc-windows-msvc
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --locked
+      - name: Build bw-ui & Windows release binary
+        shell: bash
+        run: |
+          bash crates/bw-ui/build-web.sh
+          cargo build --release --target x86_64-pc-windows-msvc -p bw-cli
+          mkdir -p dist
+          cp target/x86_64-pc-windows-msvc/release/bw.exe dist/backwrite-windows-x86_64.exe
+      - name: Zip Windows release
+        shell: pwsh
+        run: Compress-Archive -Path dist/backwrite-windows-x86_64.exe -DestinationPath dist/backwrite-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS
+    runs-on: ubuntu-24.04
+    needs: [build-linux-rpm, build-linux-deb-appimage, build-macos, build-windows]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: artifacts/*

@@ -1,0 +1,81 @@
+[workspace]
+members = [
+    "crates/bw-ast",
+    "crates/bw-engine",
+    "crates/bw-migrate",
+    "crates/bw-trust",
+    "crates/bw-cow",
+    "crates/bw-gateway",
+    "crates/bw-git",
+    "crates/bw-cdc",
+    "crates/bw-multiplayer",
+    "crates/bw-harnesses",
+    "crates/bw-ui",
+    "crates/bw-daemon",
+    "crates/bw-cli",
+    "xtask",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/backwrite/backwrite"
+homepage = "https://backwrite.dev"
+rust-version = "1.80"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0"
+argon2 = "0.5"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1.11"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+flate2 = "1.1"
+futures = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+libc = "0.2"
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+ring = "0.17"
+rsa = { version = "0.9", features = ["sha1", "pem"] }
+rusqlite = { version = "0.30", features = ["bundled", "backup"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+subtle = "2.6"
+tar = "0.4"
+tempfile = "3.10"
+thiserror = "2.0"
+tokio = { version = "1.48", features = ["full"] }
+tokio-postgres = "0.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-stream = "0.1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+walkdir = "2.5"
+webpki-roots = "1.0"
+zeroize = { version = "1.8", features = ["derive"] }
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

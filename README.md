@@ -215,3 +215,11 @@ Test complete end-to-end agent workflows on isolated CoW branches without ever t
 > **Initial Public Release Notice:** This repository (`BackWrite/BackWriteOSS`) is being prepared for the public open-source code drop. Follow this repo or visit **[backwrite.dev/docs](https://backwrite.dev/docs)** for architecture documentation, CLI references, and release updates.
 
 Licensed under the **[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)**.
+
+---
+
+## Support & Contributions
+
+- **Guided Installation & Setup:** [GETTING_STARTED.md](./GETTING_STARTED.md)
+- **Contributing Guidelines:** [CONTRIBUTING.md](./CONTRIBUTING.md)
+- **Support, Security & Contributions Email:** [support@backwrite.dev](mailto:support@backwrite.dev)

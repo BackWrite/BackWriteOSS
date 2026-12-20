@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Backwrite
+Comment=Open Backwrite database control plane
+Exec=/usr/bin/backwrite-studio
+Icon=backwrite
+Terminal=false
+Categories=Development;Database;
+StartupNotify=true
+StartupWMClass=backwrite

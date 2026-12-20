@@ -1,0 +1,23 @@
+[package]
+name = "bw-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Database wire proxy with AST guardrails, branch routing and PII masking"
+
+[dependencies]
+bw-ast = { path = "../bw-ast" }
+bw-mask = { path = "../bw-mask" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+rsa = { workspace = true }
+rand = { workspace = true }
+sha1 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

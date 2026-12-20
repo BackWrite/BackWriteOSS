@@ -1,0 +1,13 @@
+[package]
+name = "bw-upgrade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Engine upgrade precheck, canary, apply and rollback"
+
+[dependencies]
+chrono = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,17 @@
+{
+  "name": "@backwrite/mcp",
+  "version": "0.1.0",
+  "description": "Backwrite Model Context Protocol (MCP) server exposing CoW database branching, external import, Prod Reconstruct, and multiplayer agent coordination tools.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "backwrite-mcp": "./src/index.mjs"
+  },
+  "scripts": {
+    "start": "node ./src/index.mjs",
+    "test": "node --test ./test/mcp_smoke.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

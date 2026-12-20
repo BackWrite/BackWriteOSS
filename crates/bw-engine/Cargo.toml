@@ -1,0 +1,33 @@
+[package]
+name = "bw-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-Docker native database engine catalog, air-gapped .tar.zst installer, and process supervisor for Backwrite"
+
+[dependencies]
+bw-ast = { path = "../bw-ast" }
+bw-trust = { path = "../bw-trust" }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+flate2 = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+md-5 = "0.11"
+reqwest = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sha3 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+zstd = { workspace = true }
