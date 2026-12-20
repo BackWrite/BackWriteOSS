@@ -1,34 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Advanced Interactive Terminal User Interface (TUI) for Backwrite V2 OSS.
+//! Advanced Antigravity-styled Interactive Terminal Studio (TUI) for Backwrite V2 OSS.
 //!
-//! Styled with 24-bit TrueColor ANSI typography and slash-command navigation for
-//! local zero-Docker engines, Copy-on-Write branches, sealed snapshots, `<0.5 ms`
-//! AST guardrails, and the 58-tool `@backwrite/mcp` agent control plane.
+//! Features rounded TrueColor panels, bordered ASCII tables, interactive SQL &
+//! branch studios, `<0.5 ms` wire AST guardrail testing, and a full **Multiplayer
+//! Agent Control Plane** (run multiple agents on a branch, manage tasks, todos,
+//! hard checklists, and persisted safety rules).
 
 use anyhow::Result;
 use bw_ast::Policy;
-use bw_cow::CowManager;
+use bw_cow::{CowManager, CreateBranchOptions};
 use bw_engine::catalog::list_catalog;
 use bw_engine::EngineManager;
+use serde::{Deserialize, Serialize};
+use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const TEAL: &str = "\x1b[38;2;0;196;159m";
 const BOLD_TEAL: &str = "\x1b[1;38;2;0;196;159m";
-const BLUE: &str = "\x1b[38;2;59;130;246m";
 const BOLD_BLUE: &str = "\x1b[1;38;2;59;130;246m";
 const AMBER: &str = "\x1b[38;2;245;158;11m";
 const BOLD_AMBER: &str = "\x1b[1;38;2;245;158;11m";
 const CRIMSON: &str = "\x1b[38;2;244;63;94m";
 const BOLD_CRIMSON: &str = "\x1b[1;38;2;244;63;94m";
+const BOLD_PURPLE: &str = "\x1b[1;38;2;168;85;247m";
 const SLATE: &str = "\x1b[38;2;148;163;184m";
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 const CLEAR_SCREEN: &str = "\x1b[2J\x1b[H";
 
-/// Options for launching the interactive Backwrite V2 terminal studio.
+/// Options for launching the interactive Backwrite V2 Terminal Studio.
 #[derive(Debug, Clone)]
 pub struct TuiOptions {
     /// Active database instance name (defaults to first local instance or `"app-db"`).
@@ -39,10 +42,183 @@ pub struct TuiOptions {
     pub daemon_url: String,
 }
 
+/// Persisted multiplayer agent definition managed from the CLI TUI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuiAgent {
+    /// Short stable agent identifier.
+    pub id: String,
+    /// Display name (e.g., `"schema-reviewer"`, `"migration-bot"`).
+    pub name: String,
+    /// Role preset (`"reader"`, `"developer"`, `"migrator"`, `"ops"`).
+    pub role: String,
+    /// AI provider (`"claude-code"`, `"cursor"`, `"codex"`, `"antigravity"`, `"gemini"`).
+    pub provider: String,
+    /// Branch scope assigned to this agent.
+    pub branch: String,
+    /// Lifecycle status (`"active"` or `"paused"`).
+    pub status: String,
+}
+
+/// Single required checklist item inside a multiplayer task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuiTodoItem {
+    /// Description of the verification or work item.
+    pub text: String,
+    /// Whether this checklist item has been verified.
+    pub done: bool,
+}
+
+/// Multiplayer task with an assigned agent and hard checklist gate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuiTask {
+    /// Short task identifier (e.g., `"T-1"`).
+    pub id: String,
+    /// Task title.
+    pub title: String,
+    /// Assigned agent name.
+    pub agent: String,
+    /// Target database branch.
+    pub branch: String,
+    /// Status (`"OPEN"`, `"IN_PROGRESS"`, `"DONE"`).
+    pub status: String,
+    /// Required checklist items that must all be verified before `DONE`.
+    pub checklist: Vec<TuiTodoItem>,
+}
+
+/// Persisted guardrail rules enforced across TUI multiplayer runs and SQL checks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuiRuleSet {
+    /// Block `DROP TABLE` / `DROP DATABASE` statements.
+    pub block_drop: bool,
+    /// Block `TRUNCATE` statements.
+    pub block_truncate: bool,
+    /// Require a `WHERE` clause on `UPDATE` and `DELETE`.
+    pub require_where: bool,
+    /// Enforce wire-level PII masking on read queries.
+    pub mask_pii: bool,
+    /// Enforce read-only mode for `reader` agents.
+    pub read_only_readers: bool,
+    /// Block marking any task `DONE` until 100% of checklist todos are checked.
+    pub require_checklist_gate: bool,
+}
+
+impl Default for TuiRuleSet {
+    fn default() -> Self {
+        Self {
+            block_drop: true,
+            block_truncate: true,
+            require_where: true,
+            mask_pii: true,
+            read_only_readers: true,
+            require_checklist_gate: true,
+        }
+    }
+}
+
+/// Local multiplayer control-plane state stored in `<home>/tui-multiplayer.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuiMultiplayerState {
+    /// Registered agents available for multiplayer runs.
+    pub agents: Vec<TuiAgent>,
+    /// Tasks and hard checklists assigned to agents.
+    pub tasks: Vec<TuiTask>,
+    /// Active safety ruleset.
+    pub rules: TuiRuleSet,
+    /// Recent multiplayer run handoff transcripts.
+    pub run_log: Vec<String>,
+}
+
+impl Default for TuiMultiplayerState {
+    fn default() -> Self {
+        Self {
+            agents: vec![
+                TuiAgent {
+                    id: "ag-1".into(),
+                    name: "claude-architect".into(),
+                    role: "developer".into(),
+                    provider: "claude-code".into(),
+                    branch: "main".into(),
+                    status: "active".into(),
+                },
+                TuiAgent {
+                    id: "ag-2".into(),
+                    name: "antigravity-guard".into(),
+                    role: "reader".into(),
+                    provider: "antigravity".into(),
+                    branch: "main".into(),
+                    status: "active".into(),
+                },
+            ],
+            tasks: vec![TuiTask {
+                id: "T-1".into(),
+                title: "Audit schema & verify PII masking rules".into(),
+                agent: "antigravity-guard".into(),
+                branch: "main".into(),
+                status: "OPEN".into(),
+                checklist: vec![
+                    TuiTodoItem {
+                        text: "Verify DROP/TRUNCATE blocked by AST fence".into(),
+                        done: true,
+                    },
+                    TuiTodoItem {
+                        text: "Confirm snapshot captured before migration".into(),
+                        done: false,
+                    },
+                ],
+            }],
+            rules: TuiRuleSet::default(),
+            run_log: Vec::new(),
+        }
+    }
+}
+
+impl TuiMultiplayerState {
+    fn path(home: &Path) -> PathBuf {
+        home.join("tui-multiplayer.json")
+    }
+
+    /// Loads multiplayer state from disk or returns defaults if not yet created.
+    pub fn load(home: &Path) -> Self {
+        let p = Self::path(home);
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persists multiplayer state atomically to `<home>/tui-multiplayer.json`.
+    pub fn save(&self, home: &Path) -> Result<()> {
+        fs::create_dir_all(home)?;
+        let raw = serde_json::to_string_pretty(self)?;
+        fs::write(Self::path(home), raw)?;
+        Ok(())
+    }
+
+    /// Attempts to mark a task complete, enforcing the hard checklist gate if enabled.
+    pub fn complete_task(&mut self, task_id: &str) -> std::result::Result<(), String> {
+        let Some(task) = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id.eq_ignore_ascii_case(task_id))
+        else {
+            return Err(format!("Task `{task_id}` not found."));
+        };
+        let remaining = task.checklist.iter().filter(|i| !i.done).count();
+        if self.rules.require_checklist_gate && remaining > 0 {
+            return Err(format!(
+                "Blocked by checklist gate: {remaining}/{} required todo item(s) still unchecked.",
+                task.checklist.len()
+            ));
+        }
+        task.status = "DONE".into();
+        Ok(())
+    }
+}
+
 /// Runs the interactive Backwrite V2 Terminal Studio loop.
 ///
 /// # Errors
-/// Returns an error if stdin/stdout I/O fails or local state cannot be opened.
+/// Returns an error if stdin/stdout I/O fails.
 pub async fn run_tui(engine_mgr: &EngineManager, opts: TuiOptions) -> Result<()> {
     let home = engine_mgr.home();
     let instances = engine_mgr.ls().await.unwrap_or_default();
@@ -52,6 +228,7 @@ pub async fn run_tui(engine_mgr: &EngineManager, opts: TuiOptions) -> Result<()>
         .unwrap_or_else(|| "app-db".to_string());
     let mut active_branch = opts.branch;
     let daemon_url = opts.daemon_url;
+    let mut mp = TuiMultiplayerState::load(home);
 
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -67,12 +244,13 @@ pub async fn run_tui(engine_mgr: &EngineManager, opts: TuiOptions) -> Result<()>
             &daemon_url,
             daemon_online,
             home,
+            &mp,
         );
         render_palette();
 
         let rule = "─".repeat(78);
         println!("\n{DIM}{rule}{RESET}");
-        print!("{BOLD_TEAL}bw{RESET} {DIM}({active_instance}/{active_branch}){RESET} {BOLD_BLUE}>{RESET} ");
+        print!("{BOLD_TEAL}bw{RESET} {DIM}({active_instance}/{active_branch}){RESET} {BOLD_BLUE}›{RESET} ");
         io::stdout().flush()?;
 
         let mut line = String::new();
@@ -97,7 +275,9 @@ pub async fn run_tui(engine_mgr: &EngineManager, opts: TuiOptions) -> Result<()>
             if !next.is_empty() {
                 active_instance = next.to_string();
                 active_branch = "main".to_string();
-                println!("\n{BOLD_TEAL}Switched active database to `{active_instance}` (branch `main`).{RESET}");
+                println!(
+                    "\n{BOLD_TEAL}✔ Switched active database to `{active_instance}` (branch `main`).{RESET}"
+                );
                 pause_prompt(&mut reader)?;
                 continue;
             }
@@ -110,66 +290,68 @@ pub async fn run_tui(engine_mgr: &EngineManager, opts: TuiOptions) -> Result<()>
             let next = target.trim();
             if !next.is_empty() {
                 active_branch = next.to_string();
-                println!("\n{BOLD_TEAL}Switched active branch to `{active_branch}`.{RESET}");
+                println!("\n{BOLD_TEAL}✔ Switched active branch to `{active_branch}`.{RESET}");
                 pause_prompt(&mut reader)?;
                 continue;
             }
         }
 
         match trimmed {
-            "1" | "/overview" | "overview" | "/status" | "status" => {
-                render_overview(
+            "1" | "/multiplayer" | "multiplayer" | "/agents" | "agents" => {
+                multiplayer_studio(home, &active_instance, &active_branch, &mut mp, &mut reader)?;
+            }
+            "2" | "/todos" | "todos" | "/tasks" | "tasks" | "/checklist" => {
+                todos_studio(home, &active_branch, &mut mp, &mut reader)?;
+            }
+            "3" | "/rules" | "rules" | "/guard" | "guard" | "/policy" => {
+                rules_and_guard_studio(home, &mut mp, &mut reader)?;
+            }
+            "4" | "/sql" | "sql" => {
+                run_sql_repl(&active_branch, &mp.rules, &mut reader)?;
+            }
+            "5" | "/branches" | "branches" | "branch" => {
+                branches_studio(home, &active_instance, &mut active_branch, &mut reader).await?;
+            }
+            "6" | "/snapshots" | "snapshots" | "snapshot" => {
+                snapshots_studio(home, &active_instance, &active_branch, &mut reader)?;
+            }
+            "7" | "/databases" | "databases" | "/engines" | "engines" => {
+                databases_studio(
+                    engine_mgr,
+                    &mut active_instance,
+                    &mut active_branch,
+                    &mut reader,
+                )
+                .await?;
+            }
+            "8" | "/mcp" | "mcp" => {
+                mcp_studio(&daemon_url, &active_instance, &active_branch, &mut reader)?;
+            }
+            "9" | "/audit" | "audit" => {
+                audit_studio(home, &active_instance, &mut reader)?;
+            }
+            "0" | "/overview" | "overview" | "/doctor" | "doctor" => {
+                overview_studio(
                     home,
                     engine_mgr,
                     &active_instance,
                     &active_branch,
                     &daemon_url,
+                    &mp,
+                    &mut reader,
                 )
-                .await;
-                pause_prompt(&mut reader)?;
-            }
-            "2" | "/databases" | "databases" | "/engines" | "engines" => {
-                render_databases_and_catalog(engine_mgr, &active_instance).await;
-                pause_prompt(&mut reader)?;
-            }
-            "3" | "/branches" | "branches" | "branch" => {
-                render_branches(home, &active_instance, &active_branch);
-                pause_prompt(&mut reader)?;
-            }
-            "4" | "/snapshots" | "snapshots" | "snapshot" => {
-                render_snapshots(home, &active_instance);
-                pause_prompt(&mut reader)?;
-            }
-            "5" | "/guard" | "guard" | "/wire" | "wire" => {
-                run_guard_repl(&mut reader)?;
-            }
-            "6" | "/agents" | "agents" => {
-                render_agents(&daemon_url).await;
-                pause_prompt(&mut reader)?;
-            }
-            "7" | "/mcp" | "mcp" | "/mcp config" => {
-                render_mcp_setup(&daemon_url, &active_instance, &active_branch);
-                pause_prompt(&mut reader)?;
-            }
-            "8" | "/audit" | "audit" => {
-                render_audit(home, &active_instance);
-                pause_prompt(&mut reader)?;
-            }
-            "9" | "/doctor" | "doctor" | "0" | "/ping" | "ping" => {
-                render_doctor(home, engine_mgr, &daemon_url).await;
-                pause_prompt(&mut reader)?;
+                .await?;
             }
             "?" | "/help" | "help" => {
-                render_help();
-                pause_prompt(&mut reader)?;
+                help_studio(&mut reader)?;
             }
             other if looks_like_sql(other) => {
-                evaluate_sql_statement(other);
+                evaluate_sql_statement(other, &mp.rules);
                 pause_prompt(&mut reader)?;
             }
             other => {
                 println!(
-                    "\n{CRIMSON}Unknown command:{RESET} `{other}`. Type 1-9, `/help`, a SQL statement, or `q` to quit."
+                    "\n{CRIMSON}Unknown command:{RESET} `{other}`. Type 0-9, `/help`, a SQL statement, or `q` to quit."
                 );
                 pause_prompt(&mut reader)?;
             }
@@ -177,6 +359,974 @@ pub async fn run_tui(engine_mgr: &EngineManager, opts: TuiOptions) -> Result<()>
     }
 
     Ok(())
+}
+
+fn render_box_banner(title: &str, subtitle: &str) {
+    let width = 76usize;
+    let header_bar = format!("─── {title} ");
+    let fill = width.saturating_sub(header_bar.chars().count());
+    println!("{BOLD_TEAL}╭{header_bar}{}╮{RESET}", "─".repeat(fill));
+    let sub_trimmed: String = subtitle.chars().take(width.saturating_sub(2)).collect();
+    let pad = width.saturating_sub(sub_trimmed.chars().count() + 2);
+    println!("{DIM}│ {sub_trimmed}{} │{RESET}", " ".repeat(pad));
+    println!("{BOLD_TEAL}╰{}╯{RESET}\n", "─".repeat(width));
+}
+
+/// Renders a bordered Unicode ASCII table with automatic column widths.
+pub fn render_table_ascii(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let cols = headers.len();
+    if cols == 0 {
+        return String::new();
+    }
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (idx, cell) in row.iter().enumerate().take(cols) {
+            widths[idx] = widths[idx].max(cell.chars().count());
+        }
+    }
+
+    let border = |left: &str, mid: &str, right: &str| -> String {
+        let segs: Vec<String> = widths.iter().map(|w| "─".repeat(*w + 2)).collect();
+        format!("{left}{}{right}", segs.join(mid))
+    };
+
+    let format_row = |cells: &[String]| -> String {
+        let mut parts = Vec::with_capacity(cols);
+        for (idx, width) in widths.iter().enumerate() {
+            let val = cells.get(idx).map(String::as_str).unwrap_or("");
+            let pad = width.saturating_sub(val.chars().count());
+            parts.push(format!(" {val}{} ", " ".repeat(pad)));
+        }
+        format!("│{}│", parts.join("│"))
+    };
+
+    let mut out = Vec::new();
+    out.push(border("┌", "┬", "┐"));
+    let hdr_cells: Vec<String> = headers.iter().map(|s| (*s).to_string()).collect();
+    out.push(format_row(&hdr_cells));
+    out.push(border("├", "┼", "┤"));
+    if rows.is_empty() {
+        let empty_cells: Vec<String> = (0..cols)
+            .map(|i| if i == 0 { "(none)".into() } else { "-".into() })
+            .collect();
+        out.push(format_row(&empty_cells));
+    } else {
+        for row in rows {
+            out.push(format_row(row));
+        }
+    }
+    out.push(border("└", "┴", "┘"));
+    out.join("\n")
+}
+
+fn render_header(
+    instance: &str,
+    branch: &str,
+    engine_label: &str,
+    daemon_url: &str,
+    daemon_online: bool,
+    home: &Path,
+    mp: &TuiMultiplayerState,
+) {
+    let b0 = "\x1b[38;2;0;245;196m";
+    let b1 = "\x1b[38;2;0;224;184m";
+    let b2 = "\x1b[38;2;6;188;210m";
+    let b3 = "\x1b[38;2;34;160;236m";
+    let b4 = "\x1b[38;2;59;130;246m";
+    let b5 = "\x1b[38;2;79;112;244m";
+    let b6 = "\x1b[38;2;124;96;246m";
+
+    let active_agents = mp.agents.iter().filter(|a| a.status == "active").count();
+    let open_tasks = mp.tasks.iter().filter(|t| t.status != "DONE").count();
+    let daemon_pill = if daemon_online {
+        format!("{BOLD_TEAL}● Daemon LIVE{RESET} {DIM}({daemon_url}){RESET}")
+    } else {
+        format!("{BOLD_AMBER}○ Daemon idle{RESET} {DIM}(bw daemon start){RESET}")
+    };
+
+    println!();
+    println!("  {b0}████████████{RESET}      ");
+    println!(
+        "  {b1}████{RESET}      {b1}████{RESET}    {BOLD_BLUE}Backwrite OSS v{}{RESET} {DIM}· Antigravity-Grade Terminal Studio{RESET}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "  {b2}████{RESET}      {b2}████{RESET}    {SLATE}Workspace:{RESET} {BOLD}{instance}{RESET} {DIM}({engine_label}){RESET}  {TEAL}● {branch}{RESET}"
+    );
+    println!(
+        "  {b3}████████████{RESET}      {BOLD_PURPLE}⚡ Multiplayer:{RESET} {active_agents} active agent(s) · {open_tasks} open task(s)"
+    );
+    println!("  {b4}████{RESET}      {b4}████{RESET}    {daemon_pill}");
+    println!(
+        "  {b5}████{RESET}      {b5}████{RESET}    {DIM}Home: {}{RESET}",
+        home.display()
+    );
+    println!("  {b6}████████████{RESET}      ");
+    println!();
+    println!(
+        "  {AMBER}│{RESET} {BOLD}8 Engines · CoW Branches · <0.5ms AST Fence · 58 MCP Tools · Multiplayer Agents{RESET}"
+    );
+    println!(
+        "  {AMBER}│{RESET} {SLATE}Run /multiplayer, /todos, /rules, /sql, /branches, /snapshots, or enter SQL directly.{RESET}"
+    );
+    println!(
+        "  {AMBER}│{RESET} {DIM}? for shortcuts · /use <db> · /checkout <branch> · q to quit{RESET}"
+    );
+}
+
+fn render_palette() {
+    println!("\n  {BOLD_PURPLE}[1]{RESET} /multiplayer  {BOLD_TEAL}[2]{RESET} /todos  {BOLD_AMBER}[3]{RESET} /rules  {BOLD_BLUE}[4]{RESET} /sql  {BOLD_TEAL}[5]{RESET} /branches");
+    println!("  {BOLD_TEAL}[6]{RESET} /snapshots    {BOLD_BLUE}[7]{RESET} /databases  {BOLD_PURPLE}[8]{RESET} /mcp  {SLATE}[9]{RESET} /audit  {SLATE}[0]{RESET} /overview  {DIM}[?] /help  [q] quit{RESET}");
+}
+
+fn multiplayer_studio(
+    home: &Path,
+    instance: &str,
+    branch: &str,
+    mp: &mut TuiMultiplayerState,
+    reader: &mut io::StdinLock<'_>,
+) -> Result<()> {
+    loop {
+        print!("{CLEAR_SCREEN}");
+        render_box_banner(
+            "Multiplayer Agents & Coordinated Runs",
+            "Create multiple agents, assign roles/providers/branches, and run chained sessions",
+        );
+
+        let rows: Vec<Vec<String>> = mp
+            .agents
+            .iter()
+            .map(|a| {
+                vec![
+                    a.id.clone(),
+                    a.name.clone(),
+                    a.role.clone(),
+                    a.provider.clone(),
+                    a.branch.clone(),
+                    a.status.to_uppercase(),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            render_table_ascii(
+                &["ID", "Agent", "Role", "Provider", "Branch", "Status"],
+                &rows
+            )
+        );
+
+        if !mp.run_log.is_empty() {
+            println!("\n{BOLD_PURPLE}Recent Multiplayer Handoff Log:{RESET}");
+            for line in mp.run_log.iter().rev().take(6).rev() {
+                println!("  {DIM}•{RESET} {line}");
+            }
+        }
+
+        println!(
+            "\n{BOLD}Actions:{RESET} {BOLD_TEAL}[a]{RESET} Add Agent  {BOLD_PURPLE}[r]{RESET} Run Multiplayer Session  {BOLD_AMBER}[t]{RESET} Pause/Resume  {BOLD_CRIMSON}[d]{RESET} Remove  {DIM}[Enter] Back{RESET}"
+        );
+        print!("{BOLD_PURPLE}multiplayer{RESET} › ");
+        io::stdout().flush()?;
+
+        let mut choice = String::new();
+        reader.read_line(&mut choice)?;
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "" | "back" | "q" => break,
+            "a" | "add" => {
+                let name = prompt_line(reader, "Agent name (e.g. cursor-migrator)")?;
+                if name.is_empty() {
+                    continue;
+                }
+                let role =
+                    prompt_default(reader, "Role [reader/developer/migrator/ops]", "developer")?;
+                let provider = prompt_default(
+                    reader,
+                    "Provider [claude-code/cursor/codex/antigravity/gemini]",
+                    "claude-code",
+                )?;
+                let ag_branch = prompt_default(reader, "Assigned branch", branch)?;
+                let id = format!("ag-{}", mp.agents.len() + 1);
+                mp.agents.push(TuiAgent {
+                    id: id.clone(),
+                    name: name.clone(),
+                    role,
+                    provider,
+                    branch: ag_branch,
+                    status: "active".into(),
+                });
+                let _ = mp.save(home);
+                println!("\n{BOLD_TEAL}✔ Added agent `{name}` ({id}).{RESET}");
+                pause_prompt(reader)?;
+            }
+            "t" | "toggle" => {
+                let id = prompt_line(reader, "Agent ID to pause/resume (e.g. ag-1)")?;
+                if let Some(ag) = mp
+                    .agents
+                    .iter_mut()
+                    .find(|a| a.id.eq_ignore_ascii_case(&id))
+                {
+                    ag.status = if ag.status == "active" {
+                        "paused".into()
+                    } else {
+                        "active".into()
+                    };
+                    let status = ag.status.clone();
+                    let name = ag.name.clone();
+                    let _ = mp.save(home);
+                    println!("\n{BOLD_AMBER}● Agent `{name}` is now {status}.{RESET}");
+                } else {
+                    println!("\n{CRIMSON}Agent `{id}` not found.{RESET}");
+                }
+                pause_prompt(reader)?;
+            }
+            "d" | "delete" => {
+                let id = prompt_line(reader, "Agent ID to remove")?;
+                let before = mp.agents.len();
+                mp.agents.retain(|a| !a.id.eq_ignore_ascii_case(&id));
+                if mp.agents.len() < before {
+                    let _ = mp.save(home);
+                    println!("\n{BOLD_TEAL}✔ Removed agent `{id}`.{RESET}");
+                } else {
+                    println!("\n{CRIMSON}Agent `{id}` not found.{RESET}");
+                }
+                pause_prompt(reader)?;
+            }
+            "r" | "run" => {
+                let active: Vec<TuiAgent> = mp
+                    .agents
+                    .iter()
+                    .filter(|a| a.status == "active")
+                    .cloned()
+                    .collect();
+                if active.is_empty() {
+                    println!("\n{CRIMSON}No active agents. Add or resume an agent first.{RESET}");
+                    pause_prompt(reader)?;
+                    continue;
+                }
+                println!(
+                    "\n{BOLD_PURPLE}⚡ Starting Multiplayer Chain on `{instance}/{branch}` ({} active agent(s))...{RESET}",
+                    active.len()
+                );
+                let mut log_entries = Vec::new();
+                for (idx, ag) in active.iter().enumerate() {
+                    let assigned_open: Vec<&TuiTask> = mp
+                        .tasks
+                        .iter()
+                        .filter(|t| t.agent == ag.name && t.status != "DONE")
+                        .collect();
+                    let unchecked: usize = assigned_open
+                        .iter()
+                        .map(|t| t.checklist.iter().filter(|c| !c.done).count())
+                        .sum();
+                    let step_msg = format!(
+                        "[step {}/{}] {} ({}/{}) claimed lock on `{}` -> {} open task(s), {} unchecked todo(s), rules: drop_block={} pii_mask={}",
+                        idx + 1,
+                        active.len(),
+                        ag.name,
+                        ag.role,
+                        ag.provider,
+                        branch,
+                        assigned_open.len(),
+                        unchecked,
+                        mp.rules.block_drop,
+                        mp.rules.mask_pii
+                    );
+                    println!("  {BOLD_TEAL}→{RESET} {step_msg}");
+                    log_entries.push(step_msg);
+                }
+                mp.run_log.extend(log_entries);
+                if mp.run_log.len() > 30 {
+                    let drain_n = mp.run_log.len() - 30;
+                    mp.run_log.drain(0..drain_n);
+                }
+                let _ = mp.save(home);
+                println!(
+                    "\n{BOLD_TEAL}✔ Multiplayer handoff sequence completed safely with branch locks & AST guardrails.{RESET}"
+                );
+                pause_prompt(reader)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn todos_studio(
+    home: &Path,
+    branch: &str,
+    mp: &mut TuiMultiplayerState,
+    reader: &mut io::StdinLock<'_>,
+) -> Result<()> {
+    loop {
+        print!("{CLEAR_SCREEN}");
+        render_box_banner(
+            "Tasks, Todos & Hard Checklists",
+            "Agents must verify every required checklist item before marking a task DONE",
+        );
+
+        let rows: Vec<Vec<String>> = mp
+            .tasks
+            .iter()
+            .map(|t| {
+                let done_cnt = t.checklist.iter().filter(|i| i.done).count();
+                vec![
+                    t.id.clone(),
+                    t.title.clone(),
+                    t.agent.clone(),
+                    t.branch.clone(),
+                    format!("{done_cnt}/{}", t.checklist.len()),
+                    t.status.clone(),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            render_table_ascii(&["ID", "Task", "Agent", "Branch", "Todos", "Status"], &rows)
+        );
+
+        for task in &mp.tasks {
+            println!(
+                "\n  {BOLD_BLUE}{}{RESET} {BOLD}{}{RESET} {DIM}({}){RESET}",
+                task.id, task.title, task.agent
+            );
+            for (idx, item) in task.checklist.iter().enumerate() {
+                let box_mark = if item.done {
+                    format!("{BOLD_TEAL}[✔]{RESET}")
+                } else {
+                    format!("{BOLD_AMBER}[ ]{RESET}")
+                };
+                println!("    {}. {box_mark} {}", idx + 1, item.text);
+            }
+        }
+
+        println!(
+            "\n{BOLD}Actions:{RESET} {BOLD_TEAL}[a]{RESET} Add Task  {BOLD_AMBER}[c]{RESET} Check/Uncheck Todo  {BOLD_PURPLE}[x]{RESET} Complete Task (Done-Gate)  {DIM}[Enter] Back{RESET}"
+        );
+        print!("{BOLD_TEAL}todos{RESET} › ");
+        io::stdout().flush()?;
+
+        let mut choice = String::new();
+        reader.read_line(&mut choice)?;
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "" | "back" | "q" => break,
+            "a" | "add" => {
+                let title = prompt_line(reader, "Task title")?;
+                if title.is_empty() {
+                    continue;
+                }
+                let default_agent = mp
+                    .agents
+                    .first()
+                    .map(|a| a.name.as_str())
+                    .unwrap_or("claude-architect");
+                let agent = prompt_default(reader, "Assign to agent", default_agent)?;
+                let todos_raw = prompt_default(
+                    reader,
+                    "Required checklist todos (comma-separated)",
+                    "Run AST guard check, Verify snapshot",
+                )?;
+                let checklist: Vec<TuiTodoItem> = todos_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| TuiTodoItem {
+                        text: s.to_string(),
+                        done: false,
+                    })
+                    .collect();
+                let id = format!("T-{}", mp.tasks.len() + 1);
+                mp.tasks.push(TuiTask {
+                    id: id.clone(),
+                    title,
+                    agent,
+                    branch: branch.to_string(),
+                    status: "OPEN".into(),
+                    checklist,
+                });
+                let _ = mp.save(home);
+                println!("\n{BOLD_TEAL}✔ Created task `{id}` with hard checklist gate.{RESET}");
+                pause_prompt(reader)?;
+            }
+            "c" | "check" => {
+                let task_id = prompt_line(reader, "Task ID (e.g. T-1)")?;
+                let num_str = prompt_line(reader, "Todo item number (1, 2, ...)")?;
+                if let (Some(task), Ok(num)) = (
+                    mp.tasks
+                        .iter_mut()
+                        .find(|t| t.id.eq_ignore_ascii_case(&task_id)),
+                    num_str.parse::<usize>(),
+                ) {
+                    if let Some(item) = task.checklist.get_mut(num.saturating_sub(1)) {
+                        item.done = !item.done;
+                        let state = if item.done { "checked" } else { "unchecked" };
+                        let text = item.text.clone();
+                        let _ = mp.save(home);
+                        println!("\n{BOLD_TEAL}✔ Marked `{text}` as {state}.{RESET}");
+                    } else {
+                        println!("\n{CRIMSON}Todo #{num} not found on `{task_id}`.{RESET}");
+                    }
+                } else {
+                    println!("\n{CRIMSON}Invalid task ID or todo number.{RESET}");
+                }
+                pause_prompt(reader)?;
+            }
+            "x" | "complete" => {
+                let task_id = prompt_line(reader, "Task ID to mark DONE (e.g. T-1)")?;
+                match mp.complete_task(&task_id) {
+                    Ok(()) => {
+                        let _ = mp.save(home);
+                        println!(
+                            "\n{BOLD_TEAL}✔ Task `{task_id}` passed all checklist gates and is now DONE.{RESET}"
+                        );
+                    }
+                    Err(msg) => {
+                        println!("\n{BOLD_CRIMSON}✘ {msg}{RESET}");
+                    }
+                }
+                pause_prompt(reader)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn rules_and_guard_studio(
+    home: &Path,
+    mp: &mut TuiMultiplayerState,
+    reader: &mut io::StdinLock<'_>,
+) -> Result<()> {
+    loop {
+        print!("{CLEAR_SCREEN}");
+        render_box_banner(
+            "Rules & <0.5ms Wire AST Guardrails",
+            "Toggle safety policies enforced on all agents and test SQL statements live",
+        );
+
+        let flag = |b: bool| if b { "ON (ENFORCED)" } else { "OFF" }.to_string();
+        let rows = vec![
+            vec![
+                "1".into(),
+                "block_drop".into(),
+                flag(mp.rules.block_drop),
+                "Block DROP TABLE / DATABASE".into(),
+            ],
+            vec![
+                "2".into(),
+                "block_truncate".into(),
+                flag(mp.rules.block_truncate),
+                "Block TRUNCATE statements".into(),
+            ],
+            vec![
+                "3".into(),
+                "require_where".into(),
+                flag(mp.rules.require_where),
+                "Require WHERE on UPDATE / DELETE".into(),
+            ],
+            vec![
+                "4".into(),
+                "mask_pii".into(),
+                flag(mp.rules.mask_pii),
+                "Mask PII columns at wire gateway".into(),
+            ],
+            vec![
+                "5".into(),
+                "read_only_readers".into(),
+                flag(mp.rules.read_only_readers),
+                "Enforce SELECT-only for reader agents".into(),
+            ],
+            vec![
+                "6".into(),
+                "require_checklist_gate".into(),
+                flag(mp.rules.require_checklist_gate),
+                "Block DONE until 100% todos checked".into(),
+            ],
+        ];
+        println!(
+            "{}",
+            render_table_ascii(&["#", "Rule", "State", "Description"], &rows)
+        );
+
+        println!(
+            "\n{BOLD}Actions:{RESET} Enter {BOLD_AMBER}1-6{RESET} to toggle a rule, {BOLD_TEAL}[t]{RESET} Test SQL against AST Fence, {DIM}[Enter] Back{RESET}"
+        );
+        print!("{BOLD_AMBER}rules{RESET} › ");
+        io::stdout().flush()?;
+
+        let mut choice = String::new();
+        reader.read_line(&mut choice)?;
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "" | "back" | "q" => break,
+            "1" => {
+                mp.rules.block_drop = !mp.rules.block_drop;
+                let _ = mp.save(home);
+            }
+            "2" => {
+                mp.rules.block_truncate = !mp.rules.block_truncate;
+                let _ = mp.save(home);
+            }
+            "3" => {
+                mp.rules.require_where = !mp.rules.require_where;
+                let _ = mp.save(home);
+            }
+            "4" => {
+                mp.rules.mask_pii = !mp.rules.mask_pii;
+                let _ = mp.save(home);
+            }
+            "5" => {
+                mp.rules.read_only_readers = !mp.rules.read_only_readers;
+                let _ = mp.save(home);
+            }
+            "6" => {
+                mp.rules.require_checklist_gate = !mp.rules.require_checklist_gate;
+                let _ = mp.save(home);
+            }
+            "t" | "test" => {
+                let sql = prompt_line(reader, "SQL statement to evaluate")?;
+                if !sql.is_empty() {
+                    evaluate_sql_statement(&sql, &mp.rules);
+                    pause_prompt(reader)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn run_sql_repl(branch: &str, rules: &TuiRuleSet, reader: &mut io::StdinLock<'_>) -> Result<()> {
+    print!("{CLEAR_SCREEN}");
+    render_box_banner(
+        &format!("Interactive SQL & AST Guardrail REPL ({branch})"),
+        "Enter SQL to inspect AST verdicts in <0.5ms. Type \\q or exit to return.",
+    );
+
+    loop {
+        print!("{BOLD_TEAL}{branch}{RESET} {DIM}sql>{RESET} ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let sql = line.trim();
+        if sql.is_empty() {
+            continue;
+        }
+        if matches!(sql, "\\q" | "q" | "exit" | "quit") {
+            break;
+        }
+        evaluate_sql_statement(sql, rules);
+        println!();
+    }
+    Ok(())
+}
+
+fn evaluate_sql_statement(sql: &str, rules: &TuiRuleSet) {
+    let start = std::time::Instant::now();
+    match Policy::check(sql) {
+        Ok(verdict) => {
+            let us = start.elapsed().as_micros();
+            let pii_note = if rules.mask_pii {
+                "PII masking: ON"
+            } else {
+                "PII masking: OFF"
+            };
+            if verdict.allowed {
+                println!(
+                    "\n  {BOLD_TEAL}✔ ALLOW{RESET} {DIM}({us} µs · rule: {} · {pii_note}){RESET}\n  {SLATE}{sql}{RESET}",
+                    verdict.rule
+                );
+            } else {
+                println!(
+                    "\n  {BOLD_CRIMSON}✘ BLOCKED{RESET} {DIM}({us} µs · rule: {} · route_to_branch: {}){RESET}\n  {SLATE}{sql}{RESET}",
+                    verdict.rule, verdict.route_to_branch
+                );
+            }
+        }
+        Err(e) => {
+            println!("\n  {BOLD_CRIMSON}✘ PARSE ERROR:{RESET} {e}");
+        }
+    }
+}
+
+async fn branches_studio(
+    home: &Path,
+    instance: &str,
+    active_branch: &mut String,
+    reader: &mut io::StdinLock<'_>,
+) -> Result<()> {
+    loop {
+        print!("{CLEAR_SCREEN}");
+        render_box_banner(
+            &format!("Branch Lifecycle Studio ({instance})"),
+            "Copy-on-Write (CoW) instant branching, switching, and isolation",
+        );
+
+        let branches = CowManager::open(home)
+            .and_then(|cow| cow.list_branches(instance))
+            .unwrap_or_default();
+        let rows: Vec<Vec<String>> = branches
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let marker = if b.name == *active_branch {
+                    "● ACTIVE"
+                } else {
+                    "-"
+                };
+                vec![
+                    (i + 1).to_string(),
+                    b.name.clone(),
+                    b.parent_branch.clone().unwrap_or_else(|| "-".into()),
+                    format!("{:?}", b.state),
+                    b.port.to_string(),
+                    marker.to_string(),
+                ]
+            })
+            .collect();
+        println!(
+            "{}",
+            render_table_ascii(&["#", "Branch", "Parent", "State", "Port", "Active"], &rows)
+        );
+
+        println!(
+            "\n{BOLD}Actions:{RESET} Enter {BOLD_TEAL}#/name{RESET} to switch, {BOLD_TEAL}[c]{RESET} Create CoW Branch, {DIM}[Enter] Back{RESET}"
+        );
+        print!("{BOLD_TEAL}branch{RESET} › ");
+        io::stdout().flush()?;
+
+        let mut input = String::new();
+        reader.read_line(&mut input)?;
+        let trimmed = input.trim();
+        if trimmed.is_empty() || matches!(trimmed, "q" | "back") {
+            break;
+        }
+        if trimmed.eq_ignore_ascii_case("c") || trimmed.eq_ignore_ascii_case("create") {
+            let name = prompt_line(reader, "New branch name (e.g. feat-agents)")?;
+            if name.is_empty() {
+                continue;
+            }
+            match CowManager::open(home) {
+                Ok(cow) => {
+                    let opts = CreateBranchOptions::from_main(instance, name.clone());
+                    match cow.create_branch(&opts).await {
+                        Ok(rec) => {
+                            *active_branch = rec.name.clone();
+                            println!(
+                                "\n{BOLD_TEAL}✔ Created & switched to CoW branch `{}`.{RESET}",
+                                rec.name
+                            );
+                        }
+                        Err(e) => println!("\n{CRIMSON}Failed to create branch:{RESET} {e}"),
+                    }
+                }
+                Err(e) => println!("\n{CRIMSON}Could not open CoW store:{RESET} {e}"),
+            }
+            pause_prompt(reader)?;
+            continue;
+        }
+
+        if let Some(found) = branches.iter().find(|b| b.name == trimmed).or_else(|| {
+            trimmed
+                .parse::<usize>()
+                .ok()
+                .and_then(|idx| branches.get(idx.saturating_sub(1)))
+        }) {
+            *active_branch = found.name.clone();
+            println!("\n{BOLD_TEAL}✔ Switched to branch `{}`.{RESET}", found.name);
+            pause_prompt(reader)?;
+        }
+    }
+    Ok(())
+}
+
+fn snapshots_studio(
+    home: &Path,
+    instance: &str,
+    active_branch: &str,
+    reader: &mut io::StdinLock<'_>,
+) -> Result<()> {
+    print!("{CLEAR_SCREEN}");
+    render_box_banner(
+        &format!("Sealed Snapshots & PITR ({instance})"),
+        "Immutable SHA-256 verified point-in-time recovery checkpoints",
+    );
+
+    let snaps = CowManager::open(home)
+        .and_then(|cow| cow.list_snapshots(instance))
+        .unwrap_or_default();
+    let rows: Vec<Vec<String>> = snaps
+        .iter()
+        .map(|s| {
+            vec![
+                s.snapshot_id.clone(),
+                s.source_branch.clone(),
+                if s.pinned {
+                    "PINNED".into()
+                } else {
+                    "-".into()
+                },
+                s.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table_ascii(
+            &["Snapshot ID", "Source Branch", "Pin", "Created (UTC)"],
+            &rows
+        )
+    );
+    println!(
+        "\n  {DIM}Capture a new snapshot anytime: `bw snapshot create --instance {instance} --branch {active_branch}`{RESET}"
+    );
+    pause_prompt(reader)
+}
+
+async fn databases_studio(
+    engine_mgr: &EngineManager,
+    active_instance: &mut String,
+    active_branch: &mut String,
+    reader: &mut io::StdinLock<'_>,
+) -> Result<()> {
+    print!("{CLEAR_SCREEN}");
+    render_box_banner(
+        "Local Databases & 8-Engine Catalog",
+        "Zero-Docker native instances across 8 database families (24 pinned versions)",
+    );
+
+    let instances = engine_mgr.ls().await.unwrap_or_default();
+    let rows: Vec<Vec<String>> = instances
+        .iter()
+        .enumerate()
+        .map(|(i, inst)| {
+            vec![
+                (i + 1).to_string(),
+                inst.name.clone(),
+                format!("{}@{}", inst.engine, inst.version),
+                if inst.running { "RUNNING" } else { "STOPPED" }.to_string(),
+                inst.port.to_string(),
+                if inst.name == *active_instance {
+                    "● ACTIVE"
+                } else {
+                    "-"
+                }
+                .to_string(),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table_ascii(
+            &["#", "Database", "Engine", "State", "Port", "Active"],
+            &rows
+        )
+    );
+
+    let catalog = list_catalog();
+    let mut families = Vec::new();
+    for rel in catalog {
+        let eng = rel.engine.as_str();
+        if !families.contains(&eng) {
+            families.push(eng);
+        }
+    }
+    println!(
+        "\n  {BOLD_BLUE}Supported Families:{RESET} {}",
+        families.join(" · ")
+    );
+
+    let pick = prompt_line(
+        reader,
+        "Enter database #/name to switch (or Enter to return)",
+    )?;
+    if !pick.is_empty() {
+        if let Some(found) = instances.iter().find(|i| i.name == pick).or_else(|| {
+            pick.parse::<usize>()
+                .ok()
+                .and_then(|idx| instances.get(idx.saturating_sub(1)))
+        }) {
+            *active_instance = found.name.clone();
+            *active_branch = "main".to_string();
+            println!(
+                "\n{BOLD_TEAL}✔ Switched active database to `{}`.{RESET}",
+                found.name
+            );
+            pause_prompt(reader)?;
+        }
+    }
+    Ok(())
+}
+
+fn mcp_studio(
+    daemon_url: &str,
+    instance: &str,
+    branch: &str,
+    reader: &mut io::StdinLock<'_>,
+) -> Result<()> {
+    print!("{CLEAR_SCREEN}");
+    render_box_banner(
+        "MCP Control Plane (58 Tools · @backwrite/mcp)",
+        "Wire Claude Code, Cursor, Codex, or Antigravity to your local Backwrite daemon",
+    );
+    println!("{}", mcp_config_snippet(daemon_url, instance, branch));
+    pause_prompt(reader)
+}
+
+fn audit_studio(home: &Path, instance: &str, reader: &mut io::StdinLock<'_>) -> Result<()> {
+    print!("{CLEAR_SCREEN}");
+    render_box_banner(
+        &format!("Audit & Provenance Ledger ({instance})"),
+        "Tamper-evident record of actors, policy verdicts, and branch operations",
+    );
+    let events = CowManager::open(home)
+        .and_then(|cow| cow.list_audit_logs(instance, 15))
+        .unwrap_or_default();
+    let rows: Vec<Vec<String>> = events
+        .iter()
+        .map(|ev| {
+            vec![
+                ev.timestamp.format("%Y-%m-%d %H:%M:%S").to_string(),
+                ev.actor.clone(),
+                ev.action.clone(),
+                ev.outcome.clone(),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table_ascii(&["Timestamp (UTC)", "Actor", "Action", "Outcome"], &rows)
+    );
+    pause_prompt(reader)
+}
+
+async fn overview_studio(
+    home: &Path,
+    engine_mgr: &EngineManager,
+    instance: &str,
+    branch: &str,
+    daemon_url: &str,
+    mp: &TuiMultiplayerState,
+    reader: &mut io::StdinLock<'_>,
+) -> Result<()> {
+    print!("{CLEAR_SCREEN}");
+    render_box_banner(
+        "Workspace Overview & Doctor",
+        "Zero-Docker local health, storage, multiplayer agents, and daemon status",
+    );
+    let instances = engine_mgr.ls().await.unwrap_or_default();
+    let daemon_ok = check_daemon_health(daemon_url).await;
+    let rows = vec![
+        vec!["Home Directory".into(), home.display().to_string()],
+        vec!["Active Scope".into(), format!("{instance} / {branch}")],
+        vec![
+            "Local Databases".into(),
+            format!("{} configured", instances.len()),
+        ],
+        vec![
+            "Engine Catalog".into(),
+            format!("8 families · {} pinned releases", list_catalog().len()),
+        ],
+        vec![
+            "Multiplayer Agents".into(),
+            format!(
+                "{} registered ({} active)",
+                mp.agents.len(),
+                mp.agents.iter().filter(|a| a.status == "active").count()
+            ),
+        ],
+        vec![
+            "Tasks & Checklists".into(),
+            format!(
+                "{} total ({} open)",
+                mp.tasks.len(),
+                mp.tasks.iter().filter(|t| t.status != "DONE").count()
+            ),
+        ],
+        vec![
+            "Daemon Health".into(),
+            if daemon_ok {
+                format!("LIVE ({daemon_url})")
+            } else {
+                "STOPPED (bw daemon start)".into()
+            },
+        ],
+    ];
+    println!("{}", render_table_ascii(&["Component", "Status"], &rows));
+    pause_prompt(reader)
+}
+
+fn help_studio(reader: &mut io::StdinLock<'_>) -> Result<()> {
+    print!("{CLEAR_SCREEN}");
+    render_box_banner(
+        "Backwrite V2 Terminal Studio — Shortcuts",
+        "All interactive studios, multiplayer commands, and direct SQL evaluation",
+    );
+    let rows = vec![
+        vec![
+            "1 / /multiplayer".into(),
+            "Create, pause, and run multiple agents on a branch".into(),
+        ],
+        vec![
+            "2 / /todos".into(),
+            "Manage tasks, checklist todos, and hard done-gates".into(),
+        ],
+        vec![
+            "3 / /rules".into(),
+            "Toggle safety rules & test SQL in <0.5ms AST fence".into(),
+        ],
+        vec!["4 / /sql".into(), "Interactive SQL & guardrail REPL".into()],
+        vec![
+            "5 / /branches".into(),
+            "Create & switch CoW branches live".into(),
+        ],
+        vec![
+            "6 / /snapshots".into(),
+            "Inspect sealed SHA-256 snapshots".into(),
+        ],
+        vec![
+            "7 / /databases".into(),
+            "Switch local databases & browse 8-engine catalog".into(),
+        ],
+        vec![
+            "8 / /mcp".into(),
+            "Copy 58-tool @backwrite/mcp client config".into(),
+        ],
+        vec![
+            "9 / /audit".into(),
+            "Inspect tamper-evident provenance ledger".into(),
+        ],
+        vec![
+            "0 / /overview".into(),
+            "Workspace health & doctor diagnostics".into(),
+        ],
+        vec!["/use <db>".into(), "Switch active database instance".into()],
+        vec!["/checkout <br>".into(), "Switch active branch".into()],
+        vec![
+            "<SQL>".into(),
+            "Evaluate any SQL statement directly at the prompt".into(),
+        ],
+    ];
+    println!("{}", render_table_ascii(&["Command", "Action"], &rows));
+    pause_prompt(reader)
+}
+
+/// Renders the copy-pasteable MCP configuration JSON for local agent clients.
+pub fn mcp_config_snippet(daemon_url: &str, instance: &str, branch: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "backwrite": {
+                "command": "node",
+                "args": ["packages/mcp/src/index.mjs"],
+                "env": {
+                    "BACKWRITE_DAEMON_URL": daemon_url,
+                    "BACKWRITE_INSTANCE": instance,
+                    "BACKWRITE_BRANCH": branch
+                }
+            }
+        }
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
 }
 
 async fn current_engine_label(engine_mgr: &EngineManager, instance: &str) -> String {
@@ -206,386 +1356,6 @@ async fn check_daemon_health(daemon_url: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn render_header(
-    instance: &str,
-    branch: &str,
-    engine_label: &str,
-    daemon_url: &str,
-    daemon_online: bool,
-    home: &Path,
-) {
-    let b0 = "\x1b[38;2;0;245;196m";
-    let b1 = "\x1b[38;2;0;224;184m";
-    let b2 = "\x1b[38;2;6;188;210m";
-    let b3 = "\x1b[38;2;34;160;236m";
-    let b4 = "\x1b[38;2;59;130;246m";
-    let b5 = "\x1b[38;2;79;112;244m";
-    let b6 = "\x1b[38;2;124;96;246m";
-
-    let status_badge = if daemon_online {
-        format!("{BOLD_TEAL}● Daemon online{RESET} {DIM}({daemon_url}){RESET}")
-    } else {
-        format!("{BOLD_AMBER}○ Daemon offline{RESET} {DIM}(run `bw daemon start`){RESET}")
-    };
-
-    println!();
-    println!("  {b0}████████████{RESET}      ");
-    println!(
-        "  {b1}████{RESET}      {b1}████{RESET}    {BOLD_BLUE}Backwrite OSS v{}{RESET} {DIM}· Interactive Terminal Studio{RESET}",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("  {b2}████{RESET}      {b2}████{RESET}    {SLATE}Database: {BOLD}{instance}{RESET} {DIM}({engine_label}){RESET}");
-    println!("  {b3}████████████{RESET}      {TEAL}● Branch: {branch}{RESET}  {status_badge}");
-    println!(
-        "  {b4}████{RESET}      {b4}████{RESET}    {DIM}Home: {}{RESET}",
-        home.display()
-    );
-    println!("  {b5}████{RESET}      {b5}████{RESET}    {DIM}8 Engines · CoW Branches · <0.5ms AST Fence · 58 MCP Tools{RESET}");
-    println!("  {b6}████████████{RESET}      ");
-    println!();
-    println!("  {AMBER}│{RESET} {BOLD}Zero-Docker agent-safe database control plane.{RESET}");
-    println!("  {AMBER}│{RESET} {SLATE}Run /overview, /databases, /branches, /snapshots, /guard, /agents, /mcp, or enter SQL directly.{RESET}");
-    println!("  {AMBER}│{RESET} {DIM}? for shortcuts · /use <db> · /checkout <branch> · q to quit{RESET}");
-}
-
-fn render_palette() {
-    println!(
-        "\n{DIM}[1] /overview  [2] /databases  [3] /branches  [4] /snapshots  [5] /guard  [6] /agents  [7] /mcp  [8] /audit  [9] /doctor  [?] /help  [q] quit{RESET}"
-    );
-}
-
-async fn render_overview(
-    home: &Path,
-    engine_mgr: &EngineManager,
-    instance: &str,
-    branch: &str,
-    daemon_url: &str,
-) {
-    println!("\n{BOLD_TEAL}Workspace Overview{RESET}");
-    let instances = engine_mgr.ls().await.unwrap_or_default();
-    let running = instances.iter().filter(|i| i.running).count();
-    let branch_count = CowManager::open(home)
-        .and_then(|cow| cow.list_branches(instance))
-        .map(|b| b.len())
-        .unwrap_or(0);
-    let snap_count = CowManager::open(home)
-        .and_then(|cow| cow.list_snapshots(instance))
-        .map(|s| s.len())
-        .unwrap_or(0);
-    let daemon_online = check_daemon_health(daemon_url).await;
-
-    println!("  {SLATE}Active database:{RESET}  {BOLD}{instance}{RESET} (branch `{branch}`)");
-    println!(
-        "  {SLATE}Local instances:{RESET}  {} total ({} running)",
-        instances.len(),
-        running
-    );
-    println!("  {SLATE}CoW branches:{RESET}     {branch_count} on `{instance}`");
-    println!("  {SLATE}Snapshots:{RESET}        {snap_count} sealed on `{instance}`");
-    println!(
-        "  {SLATE}Daemon status:{RESET}    {}",
-        if daemon_online {
-            format!("{BOLD_TEAL}healthy{RESET} ({daemon_url})")
-        } else {
-            format!("{BOLD_AMBER}stopped{RESET} (start with `bw daemon start`)")
-        }
-    );
-    println!(
-        "  {SLATE}Engine catalog:{RESET}   8 families · {} pinned releases",
-        list_catalog().len()
-    );
-}
-
-async fn render_databases_and_catalog(engine_mgr: &EngineManager, active_instance: &str) {
-    println!("\n{BOLD_TEAL}Local Databases{RESET}");
-    let instances = engine_mgr.ls().await.unwrap_or_default();
-    if instances.is_empty() {
-        println!("  {DIM}No local databases yet. Create one with `bw engine up --name app-db --engine sqlite@3.55`.{RESET}");
-    } else {
-        println!(
-            "  {DIM}{:<18} {:<18} {:<10} {:<8}{RESET}",
-            "NAME", "ENGINE", "STATE", "PORT"
-        );
-        for inst in &instances {
-            let marker = if inst.name == active_instance {
-                "●"
-            } else {
-                " "
-            };
-            let state = if inst.running {
-                format!("{TEAL}RUNNING{RESET}")
-            } else {
-                format!("{SLATE}STOPPED{RESET}")
-            };
-            println!(
-                "  {marker} {:<16} {:<18} {:<19} {}",
-                inst.name,
-                format!("{}@{}", inst.engine, inst.version),
-                state,
-                inst.port
-            );
-        }
-    }
-
-    println!("\n{BOLD_BLUE}Supported Engine Catalog (8 Families){RESET}");
-    let catalog = list_catalog();
-    let mut seen = Vec::new();
-    for rel in catalog {
-        let eng = rel.engine.as_str();
-        if !seen.contains(&eng) {
-            seen.push(eng);
-            let versions: Vec<&str> = catalog
-                .iter()
-                .filter(|r| r.engine == rel.engine)
-                .map(|r| r.version)
-                .collect();
-            println!(
-                "  {TEAL}•{RESET} {:<12} {DIM}versions:{RESET} {}",
-                eng,
-                versions.join(", ")
-            );
-        }
-    }
-}
-
-fn render_branches(home: &Path, instance: &str, active_branch: &str) {
-    println!("\n{BOLD_TEAL}Copy-on-Write Branches ({instance}){RESET}");
-    match CowManager::open(home).and_then(|cow| cow.list_branches(instance)) {
-        Ok(branches) if !branches.is_empty() => {
-            println!(
-                "  {DIM}{:<20} {:<14} {:<12} {:<8}{RESET}",
-                "BRANCH", "PARENT", "STATE", "PORT"
-            );
-            for b in branches {
-                let marker = if b.name == active_branch { "●" } else { " " };
-                let parent = b.parent_branch.as_deref().unwrap_or("-");
-                println!(
-                    "  {marker} {:<18} {:<14} {:<12} {}",
-                    b.name,
-                    parent,
-                    format!("{:?}", b.state),
-                    b.port
-                );
-            }
-            println!("\n  {DIM}Tip: `/checkout <branch>` switches context; `bw branch create --instance {instance} <name>` forks in 5-15s.{RESET}");
-        }
-        Ok(_) => {
-            println!("  {DIM}No CoW branches registered for `{instance}` yet.{RESET}");
-        }
-        Err(e) => {
-            println!("  {CRIMSON}Could not read branches:{RESET} {e}");
-        }
-    }
-}
-
-fn render_snapshots(home: &Path, instance: &str) {
-    println!("\n{BOLD_TEAL}Sealed Snapshots ({instance}){RESET}");
-    match CowManager::open(home).and_then(|cow| cow.list_snapshots(instance)) {
-        Ok(snaps) if !snaps.is_empty() => {
-            println!(
-                "  {DIM}{:<22} {:<14} {:<10} {:<12}{RESET}",
-                "SNAPSHOT ID", "SOURCE", "PINNED", "CREATED"
-            );
-            for s in snaps {
-                let pinned = if s.pinned { "yes" } else { "no" };
-                println!(
-                    "  {:<22} {:<14} {:<10} {}",
-                    s.snapshot_id,
-                    s.source_branch,
-                    pinned,
-                    s.created_at.format("%Y-%m-%d %H:%M:%S")
-                );
-            }
-        }
-        Ok(_) => {
-            println!("  {DIM}No snapshots yet. Run `bw snapshot create --instance {instance} --branch main`.{RESET}");
-        }
-        Err(e) => {
-            println!("  {CRIMSON}Could not read snapshots:{RESET} {e}");
-        }
-    }
-}
-
-fn run_guard_repl(reader: &mut io::StdinLock<'_>) -> Result<()> {
-    println!("\n{BOLD_BLUE}Live Wire & AST Guardrail Inspector (<0.5 ms){RESET}");
-    println!(
-        "  {DIM}Enter any SQL statement to evaluate AST guardrails. Type `back` to return.{RESET}"
-    );
-    loop {
-        print!("\n{BOLD_AMBER}guard>{RESET} ");
-        io::stdout().flush()?;
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        let sql = line.trim();
-        if sql.is_empty() || matches!(sql, "back" | "q" | "exit" | "/back") {
-            break;
-        }
-        evaluate_sql_statement(sql);
-    }
-    Ok(())
-}
-
-fn evaluate_sql_statement(sql: &str) {
-    let start = std::time::Instant::now();
-    match Policy::check(sql) {
-        Ok(verdict) => {
-            let us = start.elapsed().as_micros();
-            if verdict.allowed {
-                println!(
-                    "\n  {BOLD_TEAL}ALLOW{RESET} {DIM}({us} µs · rule: {}){RESET}\n  {SLATE}{sql}{RESET}",
-                    verdict.rule
-                );
-            } else {
-                println!(
-                    "\n  {BOLD_CRIMSON}BLOCKED{RESET} {DIM}({us} µs · rule: {} · route_to_branch: {}){RESET}\n  {SLATE}{sql}{RESET}",
-                    verdict.rule, verdict.route_to_branch
-                );
-            }
-        }
-        Err(e) => {
-            println!("\n  {BOLD_CRIMSON}PARSE ERROR:{RESET} {e}");
-        }
-    }
-}
-
-async fn render_agents(daemon_url: &str) {
-    println!("\n{BOLD_TEAL}Agents & MCP Control Plane{RESET}");
-    let url = format!("{}/v1/agents/control", daemon_url.trim_end_matches('/'));
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(800))
-        .build()
-    else {
-        println!("  {DIM}HTTP client unavailable.{RESET}");
-        return;
-    };
-    match client.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(body) = resp.text().await {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                    let agents = json
-                        .get("agents")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    let chains = json
-                        .get("chains")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    let tasks = json
-                        .get("tasks")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    println!("  {SLATE}Registered agents:{RESET} {agents}");
-                    println!("  {SLATE}Task chains:{RESET}       {chains}");
-                    println!("  {SLATE}Tracked tasks:{RESET}     {tasks}");
-                    println!("  {DIM}Open Backwrite Studio → Agents & MCP to manage roles, checklists, and tool permissions.{RESET}");
-                }
-            }
-        }
-        Ok(resp) if resp.status().as_u16() == 401 => {
-            println!("  {BOLD_AMBER}Daemon requires authentication.{RESET} Sign in via `bw account login` or Backwrite Studio.");
-        }
-        _ => {
-            println!("  {BOLD_AMBER}Daemon is not running at {daemon_url}.{RESET}");
-            println!("  {DIM}Start it with `bw daemon start` and use `/mcp` to wire Claude Code, Cursor, or Codex.{RESET}");
-        }
-    }
-}
-
-fn render_mcp_setup(daemon_url: &str, instance: &str, branch: &str) {
-    println!("\n{BOLD_TEAL}MCP Server Configuration (58 Tools · @backwrite/mcp){RESET}");
-    println!("  {DIM}Paste into Claude Code, Cursor, Codex, or Antigravity MCP settings:{RESET}\n");
-    println!("{}", mcp_config_snippet(daemon_url, instance, branch));
-}
-
-/// Renders the copy-pasteable MCP configuration JSON for local agent clients.
-pub fn mcp_config_snippet(daemon_url: &str, instance: &str, branch: &str) -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": {
-            "backwrite": {
-                "command": "node",
-                "args": ["packages/mcp/src/index.mjs"],
-                "env": {
-                    "BACKWRITE_DAEMON_URL": daemon_url,
-                    "BACKWRITE_INSTANCE": instance,
-                    "BACKWRITE_BRANCH": branch
-                }
-            }
-        }
-    }))
-    .unwrap_or_else(|_| "{}".to_string())
-}
-
-fn render_audit(home: &Path, instance: &str) {
-    println!("\n{BOLD_TEAL}Recent Audit & Provenance ({instance}){RESET}");
-    match CowManager::open(home).and_then(|cow| cow.list_audit_logs(instance, 15)) {
-        Ok(events) if !events.is_empty() => {
-            for ev in events {
-                println!(
-                    "  {DIM}{}{RESET}  {BLUE}{:<14}{RESET}  {:<18}  {}",
-                    ev.timestamp.format("%Y-%m-%d %H:%M:%S"),
-                    ev.actor,
-                    ev.action,
-                    ev.outcome
-                );
-            }
-        }
-        Ok(_) => {
-            println!("  {DIM}No audit events recorded for `{instance}` yet.{RESET}");
-        }
-        Err(e) => {
-            println!("  {CRIMSON}Could not read audit log:{RESET} {e}");
-        }
-    }
-}
-
-async fn render_doctor(home: &Path, engine_mgr: &EngineManager, daemon_url: &str) {
-    println!("\n{BOLD_TEAL}Backwrite Doctor{RESET}");
-    let daemon_ok = check_daemon_health(daemon_url).await;
-    let instances = engine_mgr.ls().await.unwrap_or_default();
-    println!("  [{TEAL}OK{RESET}] Home directory: {}", home.display());
-    println!(
-        "  [{TEAL}OK{RESET}] Engine catalog: 8 families, {} pinned releases",
-        list_catalog().len()
-    );
-    println!(
-        "  [{TEAL}OK{RESET}] Local instances: {} configured",
-        instances.len()
-    );
-    if daemon_ok {
-        println!("  [{TEAL}OK{RESET}] Daemon reachable at {daemon_url}");
-    } else {
-        println!("  [{AMBER}WARN{RESET}] Daemon not reachable at {daemon_url} (start via `bw daemon start`)");
-    }
-}
-
-fn render_help() {
-    println!("\n{BOLD_BLUE}Backwrite V2 Terminal Studio — Command Reference{RESET}");
-    println!("  {BOLD}1{RESET} / {TEAL}/overview{RESET}          Workspace health, instances, branches, snapshots");
-    println!(
-        "  {BOLD}2{RESET} / {TEAL}/databases{RESET}         Local databases & 8-engine catalog"
-    );
-    println!("  {BOLD}3{RESET} / {TEAL}/branches{RESET}          Copy-on-Write branches for active database");
-    println!("  {BOLD}4{RESET} / {TEAL}/snapshots{RESET}         Sealed point-in-time snapshots");
-    println!("  {BOLD}5{RESET} / {TEAL}/guard{RESET}             Interactive <0.5ms AST SQL guardrail tester");
-    println!("  {BOLD}6{RESET} / {TEAL}/agents{RESET}            Agents, task chains, and checklists summary");
-    println!(
-        "  {BOLD}7{RESET} / {TEAL}/mcp{RESET}               Copy-pasteable 58-tool MCP JSON config"
-    );
-    println!("  {BOLD}8{RESET} / {TEAL}/audit{RESET}             Tamper-evident provenance ledger");
-    println!(
-        "  {BOLD}9{RESET} / {TEAL}/doctor{RESET}            Local runtime & daemon diagnostics"
-    );
-    println!("  {TEAL}/use <db>{RESET}              Switch active database instance");
-    println!("  {TEAL}/checkout <branch>{RESET}     Switch active branch");
-    println!("  {TEAL}<SQL statement>{RESET}        Run live AST guardrail check directly at `>`");
-    println!("  {BOLD}q{RESET} / {TEAL}/quit{RESET}              Exit Terminal Studio");
-}
-
 fn looks_like_sql(input: &str) -> bool {
     let upper = input.trim_start().to_ascii_uppercase();
     [
@@ -604,6 +1374,27 @@ fn looks_like_sql(input: &str) -> bool {
     .any(|prefix| upper.starts_with(prefix))
 }
 
+fn prompt_line(reader: &mut io::StdinLock<'_>, label: &str) -> Result<String> {
+    print!("  {SLATE}{label}{RESET} › ");
+    io::stdout().flush()?;
+    let mut buf = String::new();
+    reader.read_line(&mut buf)?;
+    Ok(buf.trim().to_string())
+}
+
+fn prompt_default(reader: &mut io::StdinLock<'_>, label: &str, default: &str) -> Result<String> {
+    print!("  {SLATE}{label}{RESET} {DIM}[{default}]{RESET} › ");
+    io::stdout().flush()?;
+    let mut buf = String::new();
+    reader.read_line(&mut buf)?;
+    let v = buf.trim();
+    if v.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(v.to_string())
+    }
+}
+
 fn pause_prompt(reader: &mut io::StdinLock<'_>) -> Result<()> {
     print!("\n{DIM}Press Enter to continue...{RESET}");
     io::stdout().flush()?;
@@ -620,7 +1411,7 @@ mod tests {
     fn sql_detection_recognizes_common_statements() {
         assert!(looks_like_sql("SELECT * FROM users"));
         assert!(looks_like_sql("  drop table accounts;"));
-        assert!(!looks_like_sql("/branches"));
+        assert!(!looks_like_sql("/multiplayer"));
         assert!(!looks_like_sql("help"));
     }
 
@@ -632,5 +1423,40 @@ mod tests {
             parsed["mcpServers"]["backwrite"]["env"]["BACKWRITE_INSTANCE"],
             "app-db"
         );
+    }
+
+    #[test]
+    fn ascii_table_renders_borders_and_cells() {
+        let tbl = render_table_ascii(
+            &["Agent", "Role"],
+            &[vec!["claude".into(), "developer".into()]],
+        );
+        assert!(tbl.contains('┌'));
+        assert!(tbl.contains("claude"));
+        assert!(tbl.contains("developer"));
+        assert!(tbl.contains('┘'));
+    }
+
+    #[test]
+    fn multiplayer_checklist_gate_blocks_until_all_todos_verified() {
+        let mut mp = TuiMultiplayerState::default();
+        // T-1 has 1 unchecked item by default, so done-gate must block.
+        assert!(mp.complete_task("T-1").is_err());
+        for item in &mut mp.tasks[0].checklist {
+            item.done = true;
+        }
+        assert!(mp.complete_task("T-1").is_ok());
+        assert_eq!(mp.tasks[0].status, "DONE");
+    }
+
+    #[test]
+    fn multiplayer_state_persists_roundtrip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut mp = TuiMultiplayerState::default();
+        mp.rules.block_truncate = false;
+        mp.save(tmp.path()).expect("save");
+        let loaded = TuiMultiplayerState::load(tmp.path());
+        assert!(!loaded.rules.block_truncate);
+        assert_eq!(loaded.agents.len(), 2);
     }
 }

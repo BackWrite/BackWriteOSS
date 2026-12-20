@@ -19,6 +19,17 @@ fn seed_sqlite_instance(bw_home: &Path, name: &str) {
     fs::create_dir_all(&paths.run_dir).expect("create run_dir");
     fs::create_dir_all(&paths.logs_dir).expect("create logs_dir");
 
+    let runtime_dir = bw_home.join("engines/sqlite/3.55/bin");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    let runtime_bin = runtime_dir.join("sqlite3");
+    fs::write(&runtime_bin, "#!/bin/sh\necho '3.55.0'\n").expect("write runtime stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod runtime stub");
+    }
+
     let cfg = InstanceConfig::new(
         name.to_string(),
         EngineKind::Sqlite,
@@ -42,6 +53,17 @@ fn seed_duckdb_instance(bw_home: &Path, name: &str) {
     fs::create_dir_all(&paths.config_dir).expect("create config_dir");
     fs::create_dir_all(&paths.run_dir).expect("create run_dir");
     fs::create_dir_all(&paths.logs_dir).expect("create logs_dir");
+
+    let runtime_dir = bw_home.join("engines/sqlite/3.55/bin");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    let runtime_bin = runtime_dir.join("sqlite3");
+    fs::write(&runtime_bin, "#!/bin/sh\necho '3.55.0'\n").expect("write runtime stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod runtime stub");
+    }
 
     let cfg = InstanceConfig::new(
         name.to_string(),
