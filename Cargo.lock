@@ -387,6 +387,7 @@ dependencies = [
  "bw-wire",
  "chrono",
  "clap",
+ "libc",
  "reqwest",
  "ring",
  "rusqlite",

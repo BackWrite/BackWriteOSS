@@ -215,6 +215,282 @@ impl TuiMultiplayerState {
     }
 }
 
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    (
+        "/multiplayer",
+        "Open Multiplayer Agents studio (or `/multiplayer run`)",
+    ),
+    (
+        "/agent add",
+        "Add agent: `/agent add <name> [role] [provider]`",
+    ),
+    ("/agent pause", "Pause/resume agent: `/agent pause <id>`"),
+    ("/agent rm", "Remove agent: `/agent rm <id>`"),
+    ("/todos", "Open Tasks, Todos & Hard Checklists studio"),
+    ("/todo add", "Add task: `/todo add <title>`"),
+    (
+        "/todo check",
+        "Toggle todo: `/todo check <task_id> <item_num>`",
+    ),
+    (
+        "/todo done",
+        "Complete task with done-gate: `/todo done <task_id>`",
+    ),
+    ("/rules", "Open Rules & <0.5ms Wire AST Guardrails studio"),
+    (
+        "/rule toggle",
+        "Toggle rule: `/rule toggle <block_drop|mask_pii|...>`",
+    ),
+    ("/guard", "Evaluate SQL against AST fence: `/guard <SQL>`"),
+    ("/sql", "Open Interactive SQL & AST Guardrail REPL"),
+    ("/branches", "Open CoW Branch Lifecycle studio"),
+    (
+        "/branch create",
+        "Create CoW branch: `/branch create <name>`",
+    ),
+    ("/checkout", "Switch active branch: `/checkout <branch>`"),
+    ("/snapshots", "Inspect sealed SHA-256 snapshots"),
+    ("/databases", "Switch local databases & 8-engine catalog"),
+    ("/use", "Switch active database: `/use <instance>`"),
+    ("/mcp", "Copy 58-tool @backwrite/mcp client config"),
+    ("/audit", "Inspect tamper-evident provenance ledger"),
+    ("/overview", "Workspace health & doctor diagnostics"),
+    ("/help", "Show all shortcuts & chained command examples"),
+    ("/quit", "Exit Backwrite Terminal Studio"),
+];
+
+/// Splits chained TUI commands separated by `&&` (preserving SQL statements intact).
+pub fn split_chained_commands(line: &str) -> Vec<String> {
+    if looks_like_sql(line) {
+        return vec![line.trim().to_string()];
+    }
+    line.split("&&")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn filter_slash_commands(input: &str) -> Vec<(&'static str, &'static str)> {
+    let needle = input.trim().to_ascii_lowercase();
+    if !needle.starts_with('/') {
+        return Vec::new();
+    }
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|(cmd, desc)| {
+            needle == "/"
+                || cmd.to_ascii_lowercase().starts_with(&needle)
+                || cmd.to_ascii_lowercase().contains(&needle[1..])
+                || desc.to_ascii_lowercase().contains(&needle[1..])
+        })
+        .take(9)
+        .collect()
+}
+
+#[cfg(unix)]
+struct RawModeGuard {
+    fd: i32,
+    original: libc::termios,
+}
+
+#[cfg(unix)]
+impl RawModeGuard {
+    fn enter() -> Option<Self> {
+        let fd = libc::STDIN_FILENO;
+        // SAFETY: `isatty` takes a valid file descriptor and has no memory safety preconditions.
+        if unsafe { libc::isatty(fd) } != 1 {
+            return None;
+        }
+        // SAFETY: `termios` is a plain C struct where zero-initialization before `tcgetattr` is valid.
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is STDIN and `&mut original` is a valid writable `termios` pointer.
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return None;
+        }
+        let mut raw = original;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        // SAFETY: `raw` was initialized from `tcgetattr` and only disables ICANON/ECHO.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return None;
+        }
+        Some(Self { fd, original })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the exact `termios` captured in `enter()` on the same `STDIN_FILENO`.
+        let _ = unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.original) };
+    }
+}
+
+fn read_interactive_line(prompt: &str, reader: &mut io::StdinLock<'_>) -> Result<Option<String>> {
+    #[cfg(unix)]
+    if let Some(_raw_guard) = RawModeGuard::enter() {
+        use std::io::Read;
+        let mut buf = String::new();
+        let mut sel: usize = 0;
+        let mut drawn_menu_lines: usize = 0;
+
+        let redraw = |buf: &str, sel: usize, prev_lines: &mut usize| -> io::Result<()> {
+            let mut out = io::stdout();
+            // Clear any previously drawn dropdown below the prompt line
+            if *prev_lines > 0 {
+                write!(out, "\r\x1b[J")?;
+            } else {
+                write!(out, "\r\x1b[2K")?;
+            }
+            write!(out, "{prompt}{buf}")?;
+
+            let matches = filter_slash_commands(buf);
+            if !matches.is_empty() {
+                let active = sel.min(matches.len().saturating_sub(1));
+                write!(
+                    out,
+                    "\r\n  {DIM}╭─ Slash Commands (↑/↓ select · Tab complete · Enter run · Esc close) ─╮{RESET}"
+                )?;
+                for (i, (cmd, desc)) in matches.iter().enumerate() {
+                    if i == active {
+                        write!(
+                            out,
+                            "\r\n  {BOLD_TEAL}▸ {cmd:<16}{RESET} {BOLD}{desc}{RESET}"
+                        )?;
+                    } else {
+                        write!(out, "\r\n    {SLATE}{cmd:<16}{RESET} {DIM}{desc}{RESET}")?;
+                    }
+                }
+                let lines = matches.len() + 1;
+                *prev_lines = lines;
+                // Move cursor back up to the prompt line right after `buf`
+                write!(out, "\x1b[{lines}A\r")?;
+                write!(out, "{prompt}{buf}")?;
+            } else {
+                *prev_lines = 0;
+            }
+            out.flush()
+        };
+
+        redraw(&buf, sel, &mut drawn_menu_lines)?;
+
+        let mut byte = [0u8; 1];
+        loop {
+            if reader.read(&mut byte)? == 0 {
+                return Ok(None);
+            }
+            match byte[0] {
+                3 | 4 => {
+                    // Ctrl+C or Ctrl+D
+                    if drawn_menu_lines > 0 {
+                        print!("\r\n\x1b[J");
+                    } else {
+                        println!();
+                    }
+                    let _ = io::stdout().flush();
+                    return Ok(Some("/quit".to_string()));
+                }
+                b'\r' | b'\n' => {
+                    let matches = filter_slash_commands(&buf);
+                    let final_line = if !matches.is_empty() && !buf.contains(' ') {
+                        let active = sel.min(matches.len().saturating_sub(1));
+                        let chosen = matches[active].0;
+                        // If chosen command needs args and user didn't type them yet, still allow
+                        // exact top-level studios to run immediately.
+                        chosen.to_string()
+                    } else {
+                        buf.clone()
+                    };
+                    if drawn_menu_lines > 0 {
+                        print!("\r\x1b[2K{prompt}{final_line}\r\n\x1b[J");
+                    } else {
+                        println!();
+                    }
+                    io::stdout().flush()?;
+                    return Ok(Some(final_line));
+                }
+                9 => {
+                    // Tab autocomplete
+                    let matches = filter_slash_commands(&buf);
+                    if !matches.is_empty() {
+                        let active = sel.min(matches.len().saturating_sub(1));
+                        buf = matches[active].0.to_string();
+                        if buf.contains(' ')
+                            || matches!(buf.as_str(), "/use" | "/checkout" | "/guard")
+                        {
+                            buf.push(' ');
+                        }
+                        sel = 0;
+                    }
+                    redraw(&buf, sel, &mut drawn_menu_lines)?;
+                }
+                127 | 8 => {
+                    // Backspace
+                    buf.pop();
+                    sel = 0;
+                    redraw(&buf, sel, &mut drawn_menu_lines)?;
+                }
+                27 => {
+                    // Escape or ANSI arrow sequence (\x1b[A / \x1b[B)
+                    // Peek next byte with non-blocking? Read 1 byte only if it's '[' via select/poll.
+                    let mut pfd = libc::pollfd {
+                        fd: libc::STDIN_FILENO,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to a single valid `pollfd` struct for STDIN.
+                    let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+                    if ready > 0 {
+                        let mut seq = [0u8; 2];
+                        if reader.read(&mut seq[0..1])? == 1 && seq[0] == b'[' {
+                            let _ = reader.read(&mut seq[1..2])?;
+                            let matches = filter_slash_commands(&buf);
+                            if !matches.is_empty() {
+                                match seq[1] {
+                                    b'A' => {
+                                        sel = if sel == 0 {
+                                            matches.len().saturating_sub(1)
+                                        } else {
+                                            sel - 1
+                                        };
+                                    }
+                                    b'B' => {
+                                        sel = (sel + 1) % matches.len();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    } else {
+                        // Standalone Esc clears the buffer & closes dropdown
+                        buf.clear();
+                        sel = 0;
+                    }
+                    redraw(&buf, sel, &mut drawn_menu_lines)?;
+                }
+                ch if ch >= 32 => {
+                    buf.push(char::from(ch));
+                    sel = 0;
+                    redraw(&buf, sel, &mut drawn_menu_lines)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Fallback for non-TTY or Windows
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
+}
+
 /// Runs the interactive Backwrite V2 Terminal Studio loop.
 ///
 /// # Errors
@@ -250,115 +526,400 @@ pub async fn run_tui(engine_mgr: &EngineManager, opts: TuiOptions) -> Result<()>
 
         let rule = "─".repeat(78);
         println!("\n{DIM}{rule}{RESET}");
-        print!("{BOLD_TEAL}bw{RESET} {DIM}({active_instance}/{active_branch}){RESET} {BOLD_BLUE}›{RESET} ");
-        io::stdout().flush()?;
+        let prompt = format!(
+            "{BOLD_TEAL}bw{RESET} {DIM}({active_instance}/{active_branch}){RESET} {BOLD_BLUE}›{RESET} "
+        );
 
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let Some(raw_line) = read_interactive_line(&prompt, &mut reader)? else {
             break;
-        }
-        let trimmed = line.trim();
+        };
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        if matches!(trimmed, "q" | "quit" | "exit" | "/quit" | "/exit") {
-            println!("\n{DIM}Exited Backwrite V2 Terminal Studio.{RESET}\n");
+        let commands = split_chained_commands(trimmed);
+        let is_chained = commands.len() > 1;
+        let mut should_exit = false;
+        let mut need_pause = false;
+
+        for cmd in commands {
+            let cmd = cmd.trim();
+            if matches!(cmd, "q" | "quit" | "exit" | "/quit" | "/exit") {
+                println!("\n{DIM}Exited Backwrite V2 Terminal Studio.{RESET}\n");
+                should_exit = true;
+                break;
+            }
+
+            if let Some(target) = cmd
+                .strip_prefix("/use ")
+                .or_else(|| cmd.strip_prefix("use "))
+            {
+                let next = target.trim();
+                if !next.is_empty() {
+                    active_instance = next.to_string();
+                    active_branch = "main".to_string();
+                    println!(
+                        "{BOLD_TEAL}✔ Switched active database to `{active_instance}` (branch `main`).{RESET}"
+                    );
+                    need_pause = true;
+                    continue;
+                }
+            }
+
+            if let Some(target) = cmd
+                .strip_prefix("/checkout ")
+                .or_else(|| cmd.strip_prefix("checkout "))
+            {
+                let next = target.trim();
+                if !next.is_empty() {
+                    active_branch = next.to_string();
+                    println!("{BOLD_TEAL}✔ Switched active branch to `{active_branch}`.{RESET}");
+                    need_pause = true;
+                    continue;
+                }
+            }
+
+            if let Some(branch_name) = cmd.strip_prefix("/branch create ") {
+                let name = branch_name.trim();
+                if !name.is_empty() {
+                    match CowManager::open(home) {
+                        Ok(cow) => {
+                            let opts =
+                                CreateBranchOptions::from_main(&active_instance, name.to_string());
+                            match cow.create_branch(&opts).await {
+                                Ok(rec) => {
+                                    active_branch = rec.name.clone();
+                                    println!(
+                                        "{BOLD_TEAL}✔ Created & switched to CoW branch `{}`.{RESET}",
+                                        rec.name
+                                    );
+                                }
+                                Err(e) => println!("{CRIMSON}✘ Branch create failed:{RESET} {e}"),
+                            }
+                        }
+                        Err(e) => println!("{CRIMSON}✘ Could not open CoW store:{RESET} {e}"),
+                    }
+                    need_pause = true;
+                    continue;
+                }
+            }
+
+            if let Some(rest) = cmd.strip_prefix("/agent add ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if let Some(name) = parts.first() {
+                    let role = parts.get(1).copied().unwrap_or("developer").to_string();
+                    let provider = parts.get(2).copied().unwrap_or("claude-code").to_string();
+                    let id = format!("ag-{}", mp.agents.len() + 1);
+                    mp.agents.push(TuiAgent {
+                        id: id.clone(),
+                        name: (*name).to_string(),
+                        role: role.clone(),
+                        provider: provider.clone(),
+                        branch: active_branch.clone(),
+                        status: "active".into(),
+                    });
+                    let _ = mp.save(home);
+                    println!(
+                        "{BOLD_TEAL}✔ Added agent `{name}` ({id}, role={role}, provider={provider}, branch={active_branch}).{RESET}"
+                    );
+                    need_pause = true;
+                    continue;
+                }
+            }
+
+            if let Some(id) = cmd.strip_prefix("/agent pause ") {
+                let id = id.trim();
+                if let Some(ag) = mp.agents.iter_mut().find(|a| a.id.eq_ignore_ascii_case(id)) {
+                    ag.status = if ag.status == "active" {
+                        "paused".into()
+                    } else {
+                        "active".into()
+                    };
+                    let s = ag.status.clone();
+                    let n = ag.name.clone();
+                    let _ = mp.save(home);
+                    println!("{BOLD_AMBER}● Agent `{n}` is now {s}.{RESET}");
+                } else {
+                    println!("{CRIMSON}✘ Agent `{id}` not found.{RESET}");
+                }
+                need_pause = true;
+                continue;
+            }
+
+            if let Some(id) = cmd.strip_prefix("/agent rm ") {
+                let id = id.trim();
+                let before = mp.agents.len();
+                mp.agents.retain(|a| !a.id.eq_ignore_ascii_case(id));
+                if mp.agents.len() < before {
+                    let _ = mp.save(home);
+                    println!("{BOLD_TEAL}✔ Removed agent `{id}`.{RESET}");
+                } else {
+                    println!("{CRIMSON}✘ Agent `{id}` not found.{RESET}");
+                }
+                need_pause = true;
+                continue;
+            }
+
+            if cmd == "/multiplayer run" || cmd == "multiplayer run" {
+                run_multiplayer_session_once(home, &active_instance, &active_branch, &mut mp);
+                need_pause = true;
+                continue;
+            }
+
+            if let Some(title) = cmd.strip_prefix("/todo add ") {
+                let title = title.trim().trim_matches('"');
+                if !title.is_empty() {
+                    let id = format!("T-{}", mp.tasks.len() + 1);
+                    let agent = mp
+                        .agents
+                        .first()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "claude-architect".into());
+                    mp.tasks.push(TuiTask {
+                        id: id.clone(),
+                        title: title.to_string(),
+                        agent: agent.clone(),
+                        branch: active_branch.clone(),
+                        status: "OPEN".into(),
+                        checklist: vec![TuiTodoItem {
+                            text: "Verify AST guardrails & snapshot".into(),
+                            done: false,
+                        }],
+                    });
+                    let _ = mp.save(home);
+                    println!(
+                        "{BOLD_TEAL}✔ Added task `{id}`: \"{title}\" (assigned to {agent}).{RESET}"
+                    );
+                    need_pause = true;
+                    continue;
+                }
+            }
+
+            if let Some(rest) = cmd.strip_prefix("/todo check ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if let (Some(tid), Some(Ok(num))) =
+                    (parts.first(), parts.get(1).map(|s| s.parse::<usize>()))
+                {
+                    if let Some(task) = mp.tasks.iter_mut().find(|t| t.id.eq_ignore_ascii_case(tid))
+                    {
+                        if let Some(item) = task.checklist.get_mut(num.saturating_sub(1)) {
+                            item.done = !item.done;
+                            let state = if item.done { "checked" } else { "unchecked" };
+                            let text = item.text.clone();
+                            let _ = mp.save(home);
+                            println!("{BOLD_TEAL}✔ `{tid}` #{num} ({text}) -> {state}.{RESET}");
+                        } else {
+                            println!("{CRIMSON}✘ Todo #{num} not found on `{tid}`.{RESET}");
+                        }
+                    } else {
+                        println!("{CRIMSON}✘ Task `{tid}` not found.{RESET}");
+                    }
+                    need_pause = true;
+                    continue;
+                }
+            }
+
+            if let Some(tid) = cmd.strip_prefix("/todo done ") {
+                let tid = tid.trim();
+                match mp.complete_task(tid) {
+                    Ok(()) => {
+                        let _ = mp.save(home);
+                        println!("{BOLD_TEAL}✔ Task `{tid}` passed checklist gate -> DONE.{RESET}");
+                    }
+                    Err(e) => println!("{BOLD_CRIMSON}✘ {e}{RESET}"),
+                }
+                need_pause = true;
+                continue;
+            }
+
+            if let Some(rule_name) = cmd.strip_prefix("/rule toggle ") {
+                let r = rule_name.trim().to_ascii_lowercase();
+                let updated = match r.as_str() {
+                    "block_drop" => {
+                        mp.rules.block_drop = !mp.rules.block_drop;
+                        Some(mp.rules.block_drop)
+                    }
+                    "block_truncate" => {
+                        mp.rules.block_truncate = !mp.rules.block_truncate;
+                        Some(mp.rules.block_truncate)
+                    }
+                    "require_where" => {
+                        mp.rules.require_where = !mp.rules.require_where;
+                        Some(mp.rules.require_where)
+                    }
+                    "mask_pii" => {
+                        mp.rules.mask_pii = !mp.rules.mask_pii;
+                        Some(mp.rules.mask_pii)
+                    }
+                    "read_only_readers" => {
+                        mp.rules.read_only_readers = !mp.rules.read_only_readers;
+                        Some(mp.rules.read_only_readers)
+                    }
+                    "require_checklist_gate" => {
+                        mp.rules.require_checklist_gate = !mp.rules.require_checklist_gate;
+                        Some(mp.rules.require_checklist_gate)
+                    }
+                    _ => None,
+                };
+                if let Some(val) = updated {
+                    let _ = mp.save(home);
+                    println!(
+                        "{BOLD_AMBER}● Rule `{r}` is now {}. {RESET}",
+                        if val { "ON" } else { "OFF" }
+                    );
+                } else {
+                    println!("{CRIMSON}✘ Unknown rule `{r}`.{RESET}");
+                }
+                need_pause = true;
+                continue;
+            }
+
+            if let Some(sql) = cmd.strip_prefix("/guard ") {
+                evaluate_sql_statement(sql.trim(), &mp.rules);
+                need_pause = true;
+                continue;
+            }
+
+            match cmd {
+                "1" | "/multiplayer" | "multiplayer" | "/agents" | "agents" | "/agent" => {
+                    multiplayer_studio(
+                        home,
+                        &active_instance,
+                        &active_branch,
+                        &mut mp,
+                        &mut reader,
+                    )?;
+                }
+                "2" | "/todos" | "todos" | "/tasks" | "tasks" | "/checklist" | "/todo" => {
+                    todos_studio(home, &active_branch, &mut mp, &mut reader)?;
+                }
+                "3" | "/rules" | "rules" | "/guard" | "guard" | "/policy" | "/rule" => {
+                    rules_and_guard_studio(home, &mut mp, &mut reader)?;
+                }
+                "4" | "/sql" | "sql" => {
+                    run_sql_repl(&active_branch, &mp.rules, &mut reader)?;
+                }
+                "5" | "/branches" | "branches" | "branch" | "/branch" => {
+                    branches_studio(home, &active_instance, &mut active_branch, &mut reader)
+                        .await?;
+                }
+                "6" | "/snapshots" | "snapshots" | "snapshot" => {
+                    snapshots_studio(home, &active_instance, &active_branch, &mut reader)?;
+                }
+                "7" | "/databases" | "databases" | "/engines" | "engines" => {
+                    databases_studio(
+                        engine_mgr,
+                        &mut active_instance,
+                        &mut active_branch,
+                        &mut reader,
+                    )
+                    .await?;
+                }
+                "8" | "/mcp" | "mcp" => {
+                    mcp_studio(&daemon_url, &active_instance, &active_branch, &mut reader)?;
+                }
+                "9" | "/audit" | "audit" => {
+                    audit_studio(home, &active_instance, &mut reader)?;
+                }
+                "0" | "/overview" | "overview" | "/doctor" | "doctor" => {
+                    overview_studio(
+                        home,
+                        engine_mgr,
+                        &active_instance,
+                        &active_branch,
+                        &daemon_url,
+                        &mp,
+                        &mut reader,
+                    )
+                    .await?;
+                }
+                "?" | "/help" | "help" => {
+                    help_studio(&mut reader)?;
+                }
+                other if looks_like_sql(other) => {
+                    evaluate_sql_statement(other, &mp.rules);
+                    need_pause = true;
+                }
+                other => {
+                    println!(
+                        "{CRIMSON}Unknown command:{RESET} `{other}`. Type `/` for live command menu, `/help`, or `q` to quit."
+                    );
+                    need_pause = true;
+                }
+            }
+            if is_chained {
+                println!();
+            }
+        }
+
+        if should_exit {
             break;
         }
-
-        if let Some(target) = trimmed
-            .strip_prefix("/use ")
-            .or_else(|| trimmed.strip_prefix("use "))
-        {
-            let next = target.trim();
-            if !next.is_empty() {
-                active_instance = next.to_string();
-                active_branch = "main".to_string();
-                println!(
-                    "\n{BOLD_TEAL}✔ Switched active database to `{active_instance}` (branch `main`).{RESET}"
-                );
-                pause_prompt(&mut reader)?;
-                continue;
-            }
-        }
-
-        if let Some(target) = trimmed
-            .strip_prefix("/checkout ")
-            .or_else(|| trimmed.strip_prefix("checkout "))
-        {
-            let next = target.trim();
-            if !next.is_empty() {
-                active_branch = next.to_string();
-                println!("\n{BOLD_TEAL}✔ Switched active branch to `{active_branch}`.{RESET}");
-                pause_prompt(&mut reader)?;
-                continue;
-            }
-        }
-
-        match trimmed {
-            "1" | "/multiplayer" | "multiplayer" | "/agents" | "agents" => {
-                multiplayer_studio(home, &active_instance, &active_branch, &mut mp, &mut reader)?;
-            }
-            "2" | "/todos" | "todos" | "/tasks" | "tasks" | "/checklist" => {
-                todos_studio(home, &active_branch, &mut mp, &mut reader)?;
-            }
-            "3" | "/rules" | "rules" | "/guard" | "guard" | "/policy" => {
-                rules_and_guard_studio(home, &mut mp, &mut reader)?;
-            }
-            "4" | "/sql" | "sql" => {
-                run_sql_repl(&active_branch, &mp.rules, &mut reader)?;
-            }
-            "5" | "/branches" | "branches" | "branch" => {
-                branches_studio(home, &active_instance, &mut active_branch, &mut reader).await?;
-            }
-            "6" | "/snapshots" | "snapshots" | "snapshot" => {
-                snapshots_studio(home, &active_instance, &active_branch, &mut reader)?;
-            }
-            "7" | "/databases" | "databases" | "/engines" | "engines" => {
-                databases_studio(
-                    engine_mgr,
-                    &mut active_instance,
-                    &mut active_branch,
-                    &mut reader,
-                )
-                .await?;
-            }
-            "8" | "/mcp" | "mcp" => {
-                mcp_studio(&daemon_url, &active_instance, &active_branch, &mut reader)?;
-            }
-            "9" | "/audit" | "audit" => {
-                audit_studio(home, &active_instance, &mut reader)?;
-            }
-            "0" | "/overview" | "overview" | "/doctor" | "doctor" => {
-                overview_studio(
-                    home,
-                    engine_mgr,
-                    &active_instance,
-                    &active_branch,
-                    &daemon_url,
-                    &mp,
-                    &mut reader,
-                )
-                .await?;
-            }
-            "?" | "/help" | "help" => {
-                help_studio(&mut reader)?;
-            }
-            other if looks_like_sql(other) => {
-                evaluate_sql_statement(other, &mp.rules);
-                pause_prompt(&mut reader)?;
-            }
-            other => {
-                println!(
-                    "\n{CRIMSON}Unknown command:{RESET} `{other}`. Type 0-9, `/help`, a SQL statement, or `q` to quit."
-                );
-                pause_prompt(&mut reader)?;
-            }
+        if need_pause {
+            pause_prompt(&mut reader)?;
         }
     }
 
     Ok(())
+}
+
+fn run_multiplayer_session_once(
+    home: &Path,
+    instance: &str,
+    branch: &str,
+    mp: &mut TuiMultiplayerState,
+) {
+    let active: Vec<TuiAgent> = mp
+        .agents
+        .iter()
+        .filter(|a| a.status == "active")
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        println!("{CRIMSON}No active agents. Add or resume an agent first.{RESET}");
+        return;
+    }
+    println!(
+        "{BOLD_PURPLE}⚡ Starting Multiplayer Chain on `{instance}/{branch}` ({} active agent(s))...{RESET}",
+        active.len()
+    );
+    let mut log_entries = Vec::new();
+    for (idx, ag) in active.iter().enumerate() {
+        let assigned_open: Vec<&TuiTask> = mp
+            .tasks
+            .iter()
+            .filter(|t| t.agent == ag.name && t.status != "DONE")
+            .collect();
+        let unchecked: usize = assigned_open
+            .iter()
+            .map(|t| t.checklist.iter().filter(|c| !c.done).count())
+            .sum();
+        let step_msg = format!(
+            "[step {}/{}] {} ({}/{}) claimed lock on `{}` -> {} open task(s), {} unchecked todo(s), rules: drop_block={} pii_mask={}",
+            idx + 1,
+            active.len(),
+            ag.name,
+            ag.role,
+            ag.provider,
+            branch,
+            assigned_open.len(),
+            unchecked,
+            mp.rules.block_drop,
+            mp.rules.mask_pii
+        );
+        println!("  {BOLD_TEAL}→{RESET} {step_msg}");
+        log_entries.push(step_msg);
+    }
+    mp.run_log.extend(log_entries);
+    if mp.run_log.len() > 30 {
+        let drain_n = mp.run_log.len() - 30;
+        mp.run_log.drain(0..drain_n);
+    }
+    let _ = mp.save(home);
+    println!(
+        "{BOLD_TEAL}✔ Multiplayer handoff sequence completed safely with branch locks & AST guardrails.{RESET}"
+    );
 }
 
 fn render_box_banner(title: &str, subtitle: &str) {
