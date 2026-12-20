@@ -67,7 +67,36 @@ fn lock(target: &Path) -> EngineResult<File> {
     Ok(file)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn lock(target: &Path) -> EngineResult<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let parent = target.parent().ok_or_else(|| EngineError::ProcessFailure {
+        context: "engine cache publication".into(),
+        detail: "cache target has no parent".into(),
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|error| EngineError::io("create engine cache parent", error))?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(sibling(target, ".install.lock")?)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(32) {
+                return EngineError::PolicyDenied {
+                    action: "engine_cache_publication".into(),
+                    reason:
+                        "another process is publishing this engine release; retry after it finishes"
+                            .into(),
+                };
+            }
+            EngineError::io("lock engine cache publication", error)
+        })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn lock(_target: &Path) -> EngineResult<File> {
     Err(EngineError::PolicyDenied {
         action: "engine_cache_publication".into(),
@@ -80,9 +109,17 @@ fn sync_parent(target: &Path) -> EngineResult<()> {
         context: "engine cache publication".into(),
         detail: "cache target has no parent".into(),
     })?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| EngineError::io("sync engine cache publication directory", error))
+    #[cfg(unix)]
+    {
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| EngineError::io("sync engine cache publication directory", error))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
 }
 
 fn recover_locked(target: &Path, previous: &Path) -> EngineResult<()> {

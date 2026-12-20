@@ -1208,57 +1208,181 @@ async fn health(State(state): State<DaemonState>) -> Json<HealthResponse> {
 }
 
 fn read_proc_rss_bytes() -> u64 {
-    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
-        return 0;
-    };
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            return kb.saturating_mul(1024);
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
         }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        // SAFETY: `ProcessMemoryCounters` is a plain C struct safe to zero-initialize.
+        let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle valid for the current process; `counters` is valid writable storage.
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        if ok != 0 {
+            return counters.working_set_size as u64;
+        }
+        return 0;
     }
-    0
+    #[cfg(not(windows))]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+            return 0;
+        };
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                return kb.saturating_mul(1024);
+            }
+        }
+        0
+    }
 }
 
 fn read_host_memory_bytes() -> (u64, u64) {
-    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
-        return (0, 0);
-    };
-    let mut total_kb = 0u64;
-    let mut avail_kb = 0u64;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total_kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail_kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
         }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        // SAFETY: `MemoryStatusEx` is a plain C struct safe to zero-initialize before setting `dw_length`.
+        let mut mem: MemoryStatusEx = unsafe { std::mem::zeroed() };
+        mem.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        // SAFETY: `mem` points to valid writable storage with `dw_length` initialized.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+        if ok != 0 {
+            let total = mem.ull_total_phys;
+            let used = total.saturating_sub(mem.ull_avail_phys);
+            return (total, used);
+        }
+        return (0, 0);
     }
-    let total = total_kb.saturating_mul(1024);
-    let used = total_kb.saturating_sub(avail_kb).saturating_mul(1024);
-    (total, used)
+    #[cfg(not(windows))]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+            return (0, 0);
+        };
+        let mut total_kb = 0u64;
+        let mut avail_kb = 0u64;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+            }
+        }
+        let total = total_kb.saturating_mul(1024);
+        let used = total_kb.saturating_sub(avail_kb).saturating_mul(1024);
+        (total, used)
+    }
 }
 
 fn read_cpu_load_1m() -> f64 {
-    std::fs::read_to_string("/proc/loadavg")
-        .ok()
-        .and_then(|s| {
-            s.split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<f64>().ok())
-        })
-        .unwrap_or(0.0)
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FileTime {
+            dw_low_date_time: u32,
+            dw_high_date_time: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemTimes(
+                lp_idle_time: *mut FileTime,
+                lp_kernel_time: *mut FileTime,
+                lp_user_time: *mut FileTime,
+            ) -> i32;
+        }
+        let to_u64 =
+            |ft: FileTime| (u64::from(ft.dw_high_date_time) << 32) | u64::from(ft.dw_low_date_time);
+        let sample = || -> Option<(u64, u64)> {
+            let mut idle = FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            };
+            let mut kernel = idle;
+            let mut user = idle;
+            // SAFETY: `idle`, `kernel`, and `user` are valid writable `FileTime` pointers.
+            let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+            if ok == 0 {
+                return None;
+            }
+            let idle_t = to_u64(idle);
+            let total_t = to_u64(kernel).saturating_add(to_u64(user));
+            Some((idle_t, total_t))
+        };
+        if let Some((i1, t1)) = sample() {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            if let Some((i2, t2)) = sample() {
+                let dt = t2.saturating_sub(t1);
+                let di = i2.saturating_sub(i1);
+                if dt > 0 {
+                    let busy_ratio = (dt.saturating_sub(di) as f64) / (dt as f64);
+                    let cores = std::thread::available_parallelism()
+                        .map(|n| n.get() as f64)
+                        .unwrap_or(1.0);
+                    return (busy_ratio * cores * 100.0).round() / 100.0;
+                }
+            }
+        }
+        return 0.0;
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| {
+                s.split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
+            .unwrap_or(0.0)
+    }
 }
 
 fn dir_size_bytes(path: &std::path::Path, depth: u8) -> u64 {

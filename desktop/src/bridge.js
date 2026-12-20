@@ -41,7 +41,16 @@
     if (!t || !t.closest) return;
     var drag = t.closest('[data-window-drag]');
     if (!drag || excluded(t)) return;
-    pending = { x: e.clientX, y: e.clientY, immediate: !isControl(t) };
+    if (!isControl(t)) {
+      e.preventDefault();
+      if (e.detail === 2) {
+        window.bwDesktopControl('maximize');
+      } else {
+        window.bwDesktopControl('drag');
+      }
+      return;
+    }
+    pending = { x: e.clientX, y: e.clientY, immediate: false };
   }, true);
   document.addEventListener('mousemove', function (e) {
     if (!pending) return;
