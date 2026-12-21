@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "platforms": [
+    "linux-x64",
+    "linux-arm64",
+    "darwin-x64",
+    "darwin-arm64",
+    "windows-x64",
+    "windows-arm64"
+  ],
+  "engines": {
+    "postgres": {
+      "channels": ["19", "18", "17"],
+      "platforms": {
+        "linux-x64": "ga",
+        "linux-arm64": "upstream_verified",
+        "darwin-x64": "upstream_verified",
+        "darwin-arm64": "upstream_verified",
+        "windows-x64": "upstream_verified",
+        "windows-arm64": "upstream_verified"
+      }
+    },
+    "mysql": {
+      "channels": ["9.7", "8.4", "8.0"],
+      "platforms": {
+        "linux-x64": "ga",
+        "linux-arm64": "upstream_verified",
+        "darwin-x64": "upstream_verified",
+        "darwin-arm64": "upstream_verified",
+        "windows-x64": "upstream_verified",
+        "windows-arm64": "upstream_verified"
+      }
+    },
+    "mariadb": {
+      "channels": ["13.1", "11.8", "11.4"],
+      "platforms": {
+        "linux-x64": "ga",
+        "linux-arm64": "pending",
+        "darwin-x64": "pending",
+        "darwin-arm64": "pending",
+        "windows-x64": "upstream_verified",
+        "windows-arm64": "upstream_verified"
+      }
+    },
+    "sqlite": {
+      "channels": ["3.55", "3.54", "3.53"],
+      "platforms": {
+        "linux-x64": "ga",
+        "linux-arm64": "pending",
+        "darwin-x64": "upstream_verified",
+        "darwin-arm64": "upstream_verified",
+        "windows-x64": "upstream_verified",
+        "windows-arm64": "upstream_verified"
+      }
+    },
+    "duckdb": {
+      "channels": ["2.0", "1.5", "1.4"],
+      "platforms": {
+        "linux-x64": "ga",
+        "linux-arm64": "upstream_verified",
+        "darwin-x64": "upstream_verified",
+        "darwin-arm64": "upstream_verified",
+        "windows-x64": "upstream_verified",
+        "windows-arm64": "upstream_verified"
+      }
+    },
+    "valkey": {
+      "channels": ["9.2", "9.1", "9.0"],
+      "platforms": {
+        "linux-x64": "ga",
+        "linux-arm64": "upstream_verified",
+        "darwin-x64": "pending",
+        "darwin-arm64": "pending",
+        "windows-x64": "unsupported",
+        "windows-arm64": "unsupported"
+      }
+    },
+    "mongodb": {
+      "channels": ["8.3", "8.0", "7.0"],
+      "platforms": {
+        "linux-x64": "ga",
+        "linux-arm64": "upstream_verified",
+        "darwin-x64": "upstream_verified",
+        "darwin-arm64": "upstream_verified",
+        "windows-x64": "upstream_verified",
+        "windows-arm64": "upstream_verified"
+      }
+    },
+    "clickhouse": {
+      "channels": ["26.10", "25.8", "24.8"],
+      "platforms": {
+        "linux-x64": "ga",
+        "linux-arm64": "upstream_verified",
+        "darwin-x64": "pending",
+        "darwin-arm64": "pending",
+        "windows-x64": "unsupported",
+        "windows-arm64": "unsupported"
+      }
+    }
+  }
+}

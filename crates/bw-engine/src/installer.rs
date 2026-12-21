@@ -11,7 +11,7 @@
 //! - Never falls back to OS packages (`apt`/`brew`) or `$PATH`.
 
 use crate::catalog::{
-    version_matches_exact, EngineRelease, MirrorConfig, PlatformTarget, RuntimeMode,
+    version_matches_exact, EngineRelease, MirrorConfig, PlatformStatus, PlatformTarget, RuntimeMode,
 };
 use crate::error::{EngineError, EngineResult};
 use chrono::{DateTime, Utc};
@@ -323,8 +323,9 @@ pub fn read_receipt(bw_home: &Path, release: &EngineRelease) -> Option<Installed
         && receipt.sbom_verified
         && receipt.sha256.len() == 64
         && receipt.sha256.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let sqlite_bin = bin_dir.join(format!("sqlite3{}", std::env::consts::EXE_SUFFIX));
     if release.engine == crate::catalog::EngineKind::Sqlite
-        && ((receipt.sha3_256.is_none() && !signed_archive) || !bin_dir.join("sqlite3").is_file())
+        && ((receipt.sha3_256.is_none() && !signed_archive) || !sqlite_bin.is_file())
     {
         return None;
     }
@@ -388,6 +389,8 @@ pub async fn install_engine(
 ) -> EngineResult<InstalledEngine> {
     crate::install_cache::recover(&engine_cache_dir(bw_home, release))?;
     opts.emit_progress("resolving", 3, format!("Resolving {}...", release.spec()));
+    let platform = PlatformTarget::current()?;
+    let platform_status = release.engine.platform_status(platform);
     let official_sqlite =
         release.engine == crate::catalog::EngineKind::Sqlite && opts.bundle_path.is_none();
     let use_local_manifest = opts.bundle_path.is_some()
@@ -396,7 +399,7 @@ pub async fn install_engine(
     let verified_artifact = if use_local_manifest {
         crate::release_trust::artifact(bw_home, release, opts)?
     } else {
-        Some(crate::release_trust::live_artifact(mirror, release).await?)
+        crate::release_trust::live_artifact_for_platform(mirror, release, platform).await?
     };
     if !opts.force {
         if let Some(cached) = read_receipt(bw_home, release) {
@@ -413,7 +416,6 @@ pub async fn install_engine(
         }
     }
 
-    let platform = PlatformTarget::current()?;
     let catalog_artifact = release.artifact_for(platform, mirror);
     let bundle_url = match &verified_artifact {
         Some(artifact) => crate::release_trust::archive_url(mirror, artifact)?,
@@ -430,12 +432,14 @@ pub async fn install_engine(
     }
 
     if verified_artifact.is_none() {
-        // Explicit development-only paths. Online production installs always use
-        // the verified signed manifest above and never fall through here.
+        // Checksum-verified official upstream fallback for `UpstreamVerified` targets
+        // (e.g. Windows/macOS/Linux-arm64 before mirror publication) or explicit local dev.
         if official_sqlite {
             return install_sqlite_runtime(&target_dir, release, platform, opts).await;
         }
-        if opts.bundle_path.is_none() && opts.allow_unverified {
+        if opts.bundle_path.is_none()
+            && (opts.allow_unverified || platform_status == PlatformStatus::UpstreamVerified)
+        {
             return crate::upstream::install_direct_upstream(bw_home, release, opts).await;
         }
     }
@@ -664,7 +668,14 @@ pub(crate) async fn verify_unpacked_binary(
     release: &EngineRelease,
 ) -> EngineResult<String> {
     let bin_name = release.engine.version_binary();
-    let bin_path = bin_dir.join(bin_name);
+    let bin_path = {
+        let host_bin = bin_dir.join(format!("{bin_name}{}", std::env::consts::EXE_SUFFIX));
+        if host_bin.exists() {
+            host_bin
+        } else {
+            bin_dir.join(bin_name)
+        }
+    };
     if !bin_path.exists() {
         return Err(EngineError::MissingBinary {
             spec: release.spec(),
@@ -748,6 +759,18 @@ fn sqlite_archive_spec(
             size: 2_890_564,
             sha3_256: "0317daee1cd64cae4f4e2dd7b973ee5a1a2cb1cbdd070bfc8e14b86be36a0510",
         }),
+        ("3.55.0", PlatformTarget::MacosX86_64) => Some(SqliteArchiveSpec {
+            url: "https://sqlite.org/2026/sqlite-tools-osx-x64-3550000.zip",
+            size: 3_038_231,
+            sha3_256: "33dcccff02e5f94fdc3e716e73e065a6fc8905c584c1f5ebc07382a8dce2dbb2",
+        }),
+        ("3.55.0", PlatformTarget::WindowsX86_64 | PlatformTarget::WindowsAarch64) => {
+            Some(SqliteArchiveSpec {
+                url: "https://sqlite.org/2026/sqlite-tools-win-x64-3550000.zip",
+                size: 4_676_892,
+                sha3_256: "44f171f4e6a60b71f07863c30047862cf0a0d0dc980e9db2c11bb14ed447d890",
+            })
+        }
         ("3.54.1", PlatformTarget::LinuxX86_64) => Some(SqliteArchiveSpec {
             url: "https://sqlite.org/2026/sqlite-tools-linux-x64-3540100.zip",
             size: 4_324_601,

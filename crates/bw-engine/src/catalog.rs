@@ -288,6 +288,31 @@ impl PlatformTarget {
             Self::WindowsAarch64 => "windows-arm64",
         }
     }
+
+    /// Parses a platform slug (`linux-x64`, `windows-x64`, `darwin-arm64`, etc.).
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "linux-x64" | "linux-x86_64" => Some(Self::LinuxX86_64),
+            "linux-arm64" | "linux-aarch64" => Some(Self::LinuxAarch64),
+            "darwin-x64" | "macos-x64" | "macos-x86_64" => Some(Self::MacosX86_64),
+            "darwin-arm64" | "macos-arm64" | "macos-aarch64" => Some(Self::MacosAarch64),
+            "windows-x64" | "win-x64" | "win32-x64" | "x86_64-pc-windows-msvc" => {
+                Some(Self::WindowsX86_64)
+            }
+            "windows-arm64" | "win-arm64" => Some(Self::WindowsAarch64),
+            _ => None,
+        }
+    }
+}
+
+pub use bw_trust::{PlatformMatrix, PlatformStatus};
+
+impl EngineKind {
+    /// Looks up the release status for `(engine, platform)` from the single-source-of-truth
+    /// `crates/bw-trust/platform-matrix.json`.
+    pub fn platform_status(self, platform: PlatformTarget) -> PlatformStatus {
+        PlatformMatrix::embedded().status(self.as_str(), platform.slug())
+    }
 }
 
 impl fmt::Display for PlatformTarget {

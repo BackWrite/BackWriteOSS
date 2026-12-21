@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Mandatory vendor provenance for downloaded/offline runtime artifacts, independent of caller-supplied public keys.
 use crate::{
-    catalog::{EngineRelease, MirrorConfig, PlatformTarget},
+    catalog::{EngineRelease, MirrorConfig, PlatformStatus, PlatformTarget},
     error::{EngineError, EngineResult},
     installer::{BundleSbom, InstallOptions},
 };
@@ -20,26 +20,72 @@ fn denied(error: impl std::fmt::Display) -> EngineError {
     }
 }
 
+fn format_missing_artifact(
+    manifest: &bw_trust::Manifest,
+    manifest_source: &str,
+    release: &EngineRelease,
+    platform: PlatformTarget,
+    status: PlatformStatus,
+) -> String {
+    let found = manifest.available_platforms(release.engine.as_str(), release.version);
+    let found_list = if found.is_empty() {
+        "none".to_string()
+    } else {
+        found.join(", ")
+    };
+    let expected_filename = format!(
+        "{}-{}-{}.tar.zst",
+        release.engine.as_str(),
+        release.full_version,
+        platform.slug()
+    );
+    format!(
+        "artifact missing: {}@{} (status: {}; missing: {}; found: [{}]; expected: {}; manifest: {})",
+        release.engine.as_str(),
+        release.version,
+        status.as_str(),
+        platform.slug(),
+        found_list,
+        expected_filename,
+        manifest_source,
+    )
+}
+
 fn find_artifact(
     manifest: &bw_trust::Manifest,
+    manifest_source: &str,
     release: &EngineRelease,
+    platform: PlatformTarget,
 ) -> EngineResult<bw_trust::Artifact> {
+    let status = release.engine.platform_status(platform);
     let artifact = manifest
-        .find(
+        .find(release.engine.as_str(), release.version, platform.slug())
+        .map_err(|_| {
+            denied(format_missing_artifact(
+                manifest,
+                manifest_source,
+                release,
+                platform,
+                status,
+            ))
+        })?;
+    if artifact.full_version != release.full_version {
+        return Err(denied(format!(
+            "authenticated manifest ({manifest_source}) reports {} for {}@{} ({}), expected {}",
+            artifact.full_version,
             release.engine.as_str(),
             release.version,
-            PlatformTarget::current()?.slug(),
-        )
-        .map_err(denied)?;
-    if artifact.full_version != release.full_version {
-        return Err(denied(
-            "authenticated manifest does not match the exact catalog version",
-        ));
+            platform.slug(),
+            release.full_version
+        )));
     }
     if artifact.sbom_sha256.is_none() {
-        return Err(denied(
-            "production runtime artifact has no signed SBOM digest",
-        ));
+        return Err(denied(format!(
+            "production runtime artifact {}@{} ({}) has no signed SBOM digest in {manifest_source}",
+            release.engine.as_str(),
+            release.version,
+            platform.slug()
+        )));
     }
     Ok(artifact.clone())
 }
@@ -133,7 +179,13 @@ pub(crate) fn artifact(
         &bw_trust::KeySet::pinned().map_err(denied)?,
     )
     .map_err(denied)?;
-    Ok(Some(find_artifact(&verified, release)?))
+    let platform = PlatformTarget::current()?;
+    Ok(Some(find_artifact(
+        &verified,
+        &manifest.display().to_string(),
+        release,
+        platform,
+    )?))
 }
 
 async fn fetch_bounded(url: &str, maximum: usize) -> EngineResult<Vec<u8>> {
@@ -196,6 +248,7 @@ pub(crate) async fn fetch_verified_manifest(
     bw_trust::Manifest::verify_bytes(&manifest_bytes, &signature_bytes, keys).map_err(denied)
 }
 
+#[cfg(test)]
 async fn live_artifact_with_keys(
     mirror: &MirrorConfig,
     release: &EngineRelease,
@@ -206,13 +259,62 @@ async fn live_artifact_with_keys(
             "no embedded release verification key is pinned; refusing online install",
         ));
     }
+    let manifest_source = format!("{}/manifest.json", mirror.base_url().trim_end_matches('/'));
     let manifest = fetch_verified_manifest(mirror.base_url(), keys).await?;
-    find_artifact(&manifest, release)
+    let platform = PlatformTarget::current()?;
+    find_artifact(&manifest, &manifest_source, release, platform)
+}
+
+/// Resolves the exact artifact from the live signed manifest fetched from the
+/// configured release host, respecting the single-source-of-truth [`PlatformStatus`] matrix:
+/// - `Ga`: hard-fails closed if the artifact is missing from the signed manifest.
+/// - `UpstreamVerified`: uses the signed mirror artifact when present; otherwise returns
+///   `Ok(None)` so the installer uses checksum-verified official upstream downloads.
+/// - `Pending` / `Unsupported`: hard-fails with an actionable status & platform diagnostic.
+pub(crate) async fn live_artifact_for_platform(
+    mirror: &MirrorConfig,
+    release: &EngineRelease,
+    platform: PlatformTarget,
+) -> EngineResult<Option<bw_trust::Artifact>> {
+    let status = release.engine.platform_status(platform);
+    if status == PlatformStatus::Unsupported {
+        return Err(denied(format!(
+            "{}@{} is unsupported on {} (no native upstream runtime binary for this OS)",
+            release.engine.as_str(),
+            release.version,
+            platform.slug()
+        )));
+    }
+    let keys = bw_trust::KeySet::pinned().map_err(denied)?;
+    if keys.is_empty() {
+        return Err(denied(
+            "no embedded release verification key is pinned; refusing online install",
+        ));
+    }
+    let manifest_source = format!("{}/manifest.json", mirror.base_url().trim_end_matches('/'));
+    let manifest = fetch_verified_manifest(mirror.base_url(), &keys).await?;
+    match find_artifact(&manifest, &manifest_source, release, platform) {
+        Ok(artifact) => Ok(Some(artifact)),
+        Err(err) => match status {
+            PlatformStatus::UpstreamVerified => {
+                tracing::info!(
+                    engine = release.engine.as_str(),
+                    version = release.version,
+                    platform = platform.slug(),
+                    "signed mirror does not yet publish this platform; falling back to checksum-verified official upstream"
+                );
+                Ok(None)
+            }
+            PlatformStatus::Ga | PlatformStatus::Pending | PlatformStatus::Unsupported => Err(err),
+        },
+    }
 }
 
 /// Resolves the exact artifact from the live signed manifest fetched from the
 /// configured release host. Fails closed on missing keys, transport errors,
 /// bad signatures, or a missing/unsupported release coordinate.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn live_artifact(
     mirror: &MirrorConfig,
     release: &EngineRelease,
@@ -372,7 +474,13 @@ mod release_resource_tests {
             .await
             .expect("verified live manifest");
         let release = crate::catalog::resolve_spec("postgres@19").unwrap();
-        let artifact = find_artifact(&verified, release).unwrap();
+        let artifact = find_artifact(
+            &verified,
+            "test-manifest.json",
+            release,
+            PlatformTarget::current().unwrap(),
+        )
+        .unwrap();
         assert_eq!(artifact.engine, "postgres");
         assert_eq!(artifact.full_version, "19.0");
         assert_eq!(
@@ -444,6 +552,7 @@ mod release_resource_tests {
             url: Some("http://example.invalid/postgres.tar.zst".into()),
             sbom_url: None,
             binary_relpath: None,
+            status: None,
         };
         let mirror = MirrorConfig::default();
         assert!(archive_url(&mirror, &artifact).is_err());

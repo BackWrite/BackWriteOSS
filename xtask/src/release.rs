@@ -56,6 +56,21 @@ pub enum ReleaseCommands {
         #[arg(long, default_value = "crates/bw-engine/src/catalog.rs")]
         catalog: PathBuf,
     },
+    /// Verify a signed engine manifest against the single-source-of-truth platform matrix.
+    /// Use `--host-only` or `--platform <slug>` during local dev; omit both on tagged releases
+    /// to enforce every `ga` entry across the full matrix.
+    VerifyTrust {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+        #[arg(long, default_value = "crates/bw-trust/platform-matrix.json")]
+        matrix: PathBuf,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long)]
+        host_only: bool,
+    },
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,6 +490,7 @@ fn build(all: bool, plan: &Path, out: &Path) -> Result<()> {
             url: None,
             sbom_url: None,
             binary_relpath: None,
+            status: Some("ga".into()),
         });
     }
     manifest.validate()?;
@@ -607,9 +623,57 @@ pub fn run(command: ReleaseCommands) -> Result<()> {
                     .find("\n    },")
                     .ok_or_else(|| anyhow!("catalog release block malformed"))?
                     + start;
-                source.replace_range(start..end,&format!("digests: TargetDigests {{ linux_x64: Some(\"{}\"), linux_arm64: Some(\"{}\"), darwin_arm64: Some(\"{}\") }},",a.sha256,b.sha256,c.sha256));
+                source.replace_range(
+                    start..end,
+                    &format!(
+                        "digests: TargetDigests {{ linux_x64: Some(\"{}\"), linux_arm64: Some(\"{}\"), darwin_x64: None, darwin_arm64: Some(\"{}\"), windows_x64: None, windows_arm64: None }},",
+                        a.sha256, b.sha256, c.sha256
+                    ),
+                );
             }
             fs::write(catalog, source)?;
+            Ok(())
+        }
+        ReleaseCommands::VerifyTrust {
+            manifest,
+            signature,
+            matrix,
+            platform,
+            host_only,
+        } => {
+            let keys = bw_trust::KeySet::pinned()?;
+            let verified = bw_trust::Manifest::verify_file(&manifest, &signature, &keys)?;
+            let loaded_matrix = bw_trust::PlatformMatrix::from_file(&matrix)?;
+            let filter_owned = if let Some(slug) = platform {
+                Some(slug)
+            } else if host_only {
+                Some(
+                    bw_engine::catalog::PlatformTarget::current()?
+                        .slug()
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            let report = verified.verify_against_matrix(&loaded_matrix, filter_owned.as_deref());
+            println!(
+                "release_trust matrix check (manifest: {}, matrix: {}, scope: {}): {} GA verified, {} non-GA skipped, {} failed",
+                manifest.display(),
+                matrix.display(),
+                filter_owned.as_deref().unwrap_or("all-ga"),
+                report.verified_ga.len(),
+                report.skipped.len(),
+                report.failures.len()
+            );
+            if !report.is_ok() {
+                for failure in &report.failures {
+                    eprintln!("  FAIL: {failure}");
+                }
+                bail!(
+                    "release_trust failed with {} missing/invalid GA artifact(s)",
+                    report.failures.len()
+                );
+            }
             Ok(())
         }
     }
@@ -676,6 +740,7 @@ mod development_key_tests {
                     url: None,
                     sbom_url: None,
                     binary_relpath: None,
+                    status: None,
                 });
             }
         }
