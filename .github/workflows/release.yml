@@ -196,7 +196,7 @@ jobs:
           }
           & $makensis "/DPRODUCT_VERSION=$ver" "packaging\windows\backwrite-studio-setup.nsi"
           if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }
-          ls -lh dist/Backwrite-Studio-Setup-windows-x86_64.exe
+          Get-Item "dist/Backwrite-Studio-Setup-windows-x86_64.exe" | Format-Table Name, Length
       - name: Zip Windows Desktop App bundle
         shell: pwsh
         run: Compress-Archive -Path win-stage\* -DestinationPath dist/Backwrite-Studio-windows-x86_64.zip

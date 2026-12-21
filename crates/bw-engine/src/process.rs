@@ -57,7 +57,7 @@ fn bounded_read(path: &std::path::Path, maximum: u64) -> EngineResult<Option<Vec
 // Serializes publication and cleanup across independent CLI/daemon processes.
 // The lock file is permanent: unlinking it would split contenders across inodes.
 fn ownership_lock(paths: &InstancePaths) -> EngineResult<fs::File> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         let file = fs::OpenOptions::new()
@@ -77,7 +77,27 @@ fn ownership_lock(paths: &InstancePaths) -> EngineResult<fs::File> {
         }
         Ok(file)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(paths.run_dir.join("ownership.lock"))
+            .map_err(|e| {
+                if e.raw_os_error() == Some(32) {
+                    return EngineError::io(
+                        "daemon ownership is being updated; retry after the active operation",
+                        e,
+                    );
+                }
+                EngineError::io("open daemon ownership lock", e)
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = paths;
         Err(failure(
