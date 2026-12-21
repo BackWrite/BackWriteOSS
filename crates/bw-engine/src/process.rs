@@ -201,7 +201,120 @@ fn incarnation(pid: u32) -> EngineResult<Option<(String, u64)>> {
         .map_err(|e| EngineError::io("read boot identity", e))?;
     Ok(Some((boot.trim().to_string(), start_ticks)))
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn incarnation(pid: u32) -> EngineResult<Option<(String, u64)>> {
+    if pid <= 1 {
+        return Err(failure("refusing reserved PID"));
+    }
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as i32,
+    ];
+    let mut info: libc::kinfo_proc = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::kinfo_proc>();
+    // SAFETY: `mib` has 4 valid sysctl selectors and `info` is a properly sized `kinfo_proc` buffer.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            (&mut info as *mut libc::kinfo_proc).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size == 0 {
+        return Ok(None);
+    }
+    // SZOMB (5) means zombie process — treat as exited.
+    if info.kp_proc.p_stat == 5 {
+        return Ok(None);
+    }
+    let start_sec = u64::try_from(info.kp_proc.p_un.__p_starttime.tv_sec).unwrap_or(0);
+    let start_usec = u64::try_from(info.kp_proc.p_un.__p_starttime.tv_usec).unwrap_or(0);
+    let start_ticks = start_sec
+        .saturating_mul(1_000_000)
+        .saturating_add(start_usec)
+        .max(1);
+
+    let mut boot_mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    let mut boottime: libc::timeval = unsafe { std::mem::zeroed() };
+    let mut boot_size = std::mem::size_of::<libc::timeval>();
+    // SAFETY: `boot_mib` requests KERN_BOOTTIME into a valid `timeval` struct.
+    let brc = unsafe {
+        libc::sysctl(
+            boot_mib.as_mut_ptr(),
+            boot_mib.len() as u32,
+            (&mut boottime as *mut libc::timeval).cast(),
+            &mut boot_size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let boot_id = if brc == 0 {
+        format!("darwin-boot-{}.{}", boottime.tv_sec, boottime.tv_usec)
+    } else {
+        "darwin-boot-0".to_string()
+    };
+    Ok(Some((boot_id, start_ticks)))
+}
+
+#[cfg(windows)]
+fn incarnation(pid: u32) -> EngineResult<Option<(String, u64)>> {
+    if pid <= 4 {
+        return Err(failure("refusing reserved PID"));
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn GetExitCodeProcess(handle: isize, exit_code: *mut u32) -> i32;
+        fn GetProcessTimes(
+            handle: isize,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    // SAFETY: Win32 handle is validated non-zero and closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return Ok(None);
+        }
+        let mut exit_code: u32 = 0;
+        let got_code = GetExitCodeProcess(handle, &mut exit_code);
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let got_times = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if got_code == 0 || exit_code != STILL_ACTIVE {
+            return Ok(None);
+        }
+        if got_times == 0 {
+            return Err(failure("failed to query Windows process creation time"));
+        }
+        let start_ticks = ((u64::from(creation.high)) << 32) | u64::from(creation.low);
+        if start_ticks == 0 {
+            return Err(failure("missing Windows process creation timestamp"));
+        }
+        Ok(Some(("windows-filetime-v1".to_string(), start_ticks)))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn incarnation(_pid: u32) -> EngineResult<Option<(String, u64)>> {
     Err(failure("OS process-incarnation verification is not implemented on this platform; refusing unsafe PID ownership"))
 }
@@ -410,7 +523,124 @@ pub(crate) async fn terminate(
             "daemon exit was not confirmed; ownership records and data retained",
         ))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let identity = stored(paths)?
+            .ok_or_else(|| failure("missing daemon ownership proof; no signal sent"))?;
+        identity.check_paths(paths)?;
+        if identity.pid != pid || native_pid(paths)?.is_some_and(|p| p != pid) {
+            return Err(failure(
+                "requested PID differs from daemon ownership; no signal sent",
+            ));
+        }
+        if checked_live_pid(paths)? != Some(pid) {
+            return Ok(());
+        }
+        let sig = if fast_postgres {
+            libc::SIGINT
+        } else {
+            libc::SIGTERM
+        };
+        // SAFETY: `pid` was just verified against its macOS start timestamp + boot epoch.
+        if unsafe { libc::kill(pid as libc::pid_t, sig) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(EngineError::io("signal owned daemon", e));
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while tokio::time::Instant::now() < deadline {
+            if checked_live_pid(paths)?.is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if checked_live_pid(paths)? == Some(pid) {
+            // SAFETY: incarnation still matches before escalation to SIGKILL.
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if checked_live_pid(paths)?.is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(failure(
+            "daemon exit was not confirmed; ownership records and data retained",
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let _ = fast_postgres;
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_OBJECT_0: u32 = 0;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn GetProcessTimes(
+                handle: isize,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+            fn TerminateProcess(handle: isize, exit_code: u32) -> i32;
+            fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        let identity = stored(paths)?
+            .ok_or_else(|| failure("missing daemon ownership proof; no signal sent"))?;
+        identity.check_paths(paths)?;
+        if identity.pid != pid || native_pid(paths)?.is_some_and(|p| p != pid) {
+            return Err(failure(
+                "requested PID differs from daemon ownership; no signal sent",
+            ));
+        }
+        // SAFETY: We pin a Win32 process HANDLE, verify its exact FILETIME creation
+        // timestamp while holding the handle (preventing PID-reuse races), terminate,
+        // wait for exit, and always close the handle.
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if handle == 0 {
+                return Ok(());
+            }
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+            let actual_ticks = ((u64::from(creation.high)) << 32) | u64::from(creation.low);
+            if ok == 0 || actual_ticks != identity.start_ticks {
+                CloseHandle(handle);
+                return Ok(());
+            }
+            let _ = TerminateProcess(handle, 0);
+            let wait_ms = u32::try_from(timeout_ms.clamp(250, 30_000)).unwrap_or(5_000);
+            let wait_rc = WaitForSingleObject(handle, wait_ms);
+            CloseHandle(handle);
+            if wait_rc == WAIT_OBJECT_0 {
+                Ok(())
+            } else {
+                Err(failure(
+                    "daemon exit was not confirmed; ownership records and data retained",
+                ))
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (paths, pid, timeout_ms, fast_postgres);
         Err(failure(

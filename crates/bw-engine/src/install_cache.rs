@@ -52,9 +52,17 @@ fn lock(target: &Path) -> EngineResult<File> {
         .open(sibling(target, ".install.lock")?)
         .map_err(|error| EngineError::io("open engine cache publication lock", error))?;
     // SAFETY: this valid descriptor stays open in the returned guard; flock releases on close/crash.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    // Brief bounded retry absorbs transient EWOULDBLOCK when a sibling thread forks before exec.
+    for attempt in 0..5 {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::WouldBlock {
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
             return Err(EngineError::PolicyDenied {
                 action: "engine_cache_publication".into(),
                 reason:

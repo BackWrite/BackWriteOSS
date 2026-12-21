@@ -585,6 +585,8 @@ pub fn page(mut studio: Signal<StudioState>, active: Signal<Page>) -> Element {
     let mut connect_uri = use_signal(String::new);
     let mut connect_mode = use_signal(|| "full_mirror".to_string());
     let mut connect_row_limit = use_signal(|| "1000".to_string());
+    let mut connect_mask_pii = use_signal(|| true);
+    let mut connect_cfg = use_signal(ConnectFormState::default);
     let mut connect_error = use_signal(String::new);
     let mut connect_creating = use_signal(|| false);
     let mut connect_result = use_signal(|| None::<Value>);
@@ -850,7 +852,7 @@ pub fn page(mut studio: Signal<StudioState>, active: Signal<Page>) -> Element {
         }
     };
     let connect_provider_value = connect_provider();
-    let (connect_provider_label, connect_provider_placeholder, connect_provider_hint) =
+    let (connect_provider_label, connect_provider_placeholder, _connect_provider_hint) =
         import_provider_entry(&connect_provider_value);
     let connect_mode_options: Vec<(String, String)> = if connect_engine_value == "duckdb" {
         vec![(
@@ -1636,138 +1638,990 @@ pub fn page(mut studio: Signal<StudioState>, active: Signal<Page>) -> Element {
                                     }
                                 }
                             }
-                            div { class: "db-create-body",
-                                div { class: "db-create-section",
-                                    div { class: "db-create-section-head",
-                                        div { class: "db-create-section-title", "Source connection" }
-                                        div { class: "muted", "Choose the source type and paste a connection URI. Credentials are sent only to the local Backwrite daemon." }
-                                    }
-                                    div { class: "db-create-grid-2",
-                                        div { class: "field",
-                                            label { "Local instance name" }
-                                            input {
-                                                id: "db-connect-name",
-                                                class: "input mono",
-                                                placeholder: "existing-db",
-                                                value: "{connect_name}",
-                                                oninput: move |event| {
-                                                    connect_error.set(String::new());
-                                                    connect_name.set(event.value());
+                            div { class: "db-create-body", style: "max-height: 58vh; overflow-y: auto; padding-right: 6px;",
+                                {
+                                    let cfg = connect_cfg();
+                                    let tab = cfg.active_tab.clone();
+                                    let tab_items: [(&str, &str); 6] = [
+                                        ("general", "General"),
+                                        ("auth", "Authentication"),
+                                        ("security", "Security & Network"),
+                                        ("pooling", "Pooling & Timeouts"),
+                                        ("init", "Init & Replication"),
+                                        ("import", "Import & Review"),
+                                    ];
+                                    let resolved_preview = if !connect_uri().trim().is_empty() {
+                                        crate::branch_model::masked_uri(&connect_uri())
+                                    } else {
+                                        "Enter host & credentials or select a connection method".to_string()
+                                    };
+                                    let sync_uri = move |next: &ConnectFormState, eng: &str| {
+                                        let mut target_uri = connect_uri;
+                                        let built = next.build_uri(eng);
+                                        if !built.is_empty() {
+                                            target_uri.set(built);
+                                        }
+                                    };
+                                    rsx! {
+                                        div { class: "row gap-xs", style: "flex-wrap: wrap; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px;",
+                                            for (tid, tlabel) in tab_items {
+                                                {
+                                                    let active_t = tab == tid;
+                                                    let tid_s = tid.to_string();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: if active_t { "btn btn-primary btn-sm" } else { "btn btn-ghost btn-sm" },
+                                                            onclick: move |_| {
+                                                                let mut next = connect_cfg();
+                                                                next.active_tab = tid_s.clone();
+                                                                connect_cfg.set(next);
+                                                            },
+                                                            "{tlabel}"
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
-                                        div { class: "field",
-                                            label { "Source type" }
-                                            StyledSelect {
-                                                id: Some("db-connect-provider".to_string()),
-                                                label: "".to_string(),
-                                                value: connect_provider_value.clone(),
-                                                options: provider_options.clone(),
-                                                on_change: move |value: String| {
-                                                    connect_error.set(String::new());
-                                                    connect_provider.set(value.clone());
-                                                    let st = studio.peek();
-                                                    if let Some(target) = crate::branch_model::import_provider_target(&value) {
-                                                        if st.catalog.iter().any(|entry| text_at(entry, "engine") == target) {
-                                                            let version = default_version_for(&st.catalog, target);
-                                                            connect_engine.set(target.to_string());
-                                                            connect_version.set(version);
-                                                            if target == "duckdb" {
-                                                                connect_mode.set("full_mirror".to_string());
+
+                                        if tab == "general" {
+                                            div { class: "db-create-section",
+                                                div { class: "db-create-section-head",
+                                                    div { class: "db-create-section-title", "General & Connection Credentials" }
+                                                    div { class: "muted", "Configure host, port, database, schema, and connection mode — no raw URL required." }
+                                                }
+                                                div { class: "db-create-grid-2",
+                                                    div { class: "field",
+                                                        label { "Connection / Instance Name" }
+                                                        input {
+                                                            id: "db-connect-name",
+                                                            class: "input mono",
+                                                            placeholder: "prod-primary",
+                                                            value: "{connect_name}",
+                                                            oninput: move |event| {
+                                                                connect_error.set(String::new());
+                                                                connect_name.set(event.value());
                                                             }
                                                         }
                                                     }
-                                                },
-                                                searchable: true,
-                                                leading_icon: "database".to_string(),
-                                                compact: false,
+                                                    div { class: "field",
+                                                        label { "Source Provider" }
+                                                        StyledSelect {
+                                                            id: Some("db-connect-provider".to_string()),
+                                                            label: "".to_string(),
+                                                            value: connect_provider_value.clone(),
+                                                            options: provider_options.clone(),
+                                                            on_change: move |value: String| {
+                                                                connect_error.set(String::new());
+                                                                connect_provider.set(value.clone());
+                                                                let st = studio.peek();
+                                                                if let Some(target) = crate::branch_model::import_provider_target(&value) {
+                                                                    if st.catalog.iter().any(|entry| text_at(entry, "engine") == target) {
+                                                                        let version = default_version_for(&st.catalog, target);
+                                                                        connect_engine.set(target.to_string());
+                                                                        connect_version.set(version);
+                                                                        if target == "duckdb" {
+                                                                            connect_mode.set("full_mirror".to_string());
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            searchable: true,
+                                                            leading_icon: "database".to_string(),
+                                                            compact: false,
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Target Engine" }
+                                                        StyledSelect {
+                                                            id: Some("db-connect-engine".to_string()),
+                                                            label: "".to_string(),
+                                                            value: connect_engine_value.clone(),
+                                                            options: engine_options.clone(),
+                                                            on_change: move |value: String| {
+                                                                connect_error.set(String::new());
+                                                                let st = studio.peek();
+                                                                let version = default_version_for(&st.catalog, &value);
+                                                                connect_engine.set(value.clone());
+                                                                connect_version.set(version);
+                                                                let mut next = connect_cfg();
+                                                                next.port = default_port_for_engine(&value).to_string();
+                                                                sync_uri(&next, &value);
+                                                                connect_cfg.set(next);
+                                                            },
+                                                            searchable: true,
+                                                            leading_icon: "database".to_string(),
+                                                            compact: false,
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Pinned Version" }
+                                                        StyledSelect {
+                                                            id: Some("db-connect-version".to_string()),
+                                                            label: "".to_string(),
+                                                            value: connect_version_value.clone(),
+                                                            options: connect_version_options.clone(),
+                                                            on_change: move |value: String| connect_version.set(value),
+                                                            searchable: true,
+                                                            leading_icon: "key".to_string(),
+                                                            compact: false,
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "field",
+                                                    label { "Connection Method" }
+                                                    StyledSelect {
+                                                        label: "Connection Method".to_string(),
+                                                        value: cfg.conn_method.clone(),
+                                                        options: vec![
+                                                            ("direct".to_string(), "Direct Connection (Host, Port & Credentials)".to_string()),
+                                                            ("session_pool".to_string(), "Session Pooling (PgBouncer / Supavisor :5432)".to_string()),
+                                                            ("tx_pool".to_string(), "Transaction Pooling (:6543)".to_string()),
+                                                            ("supabase_pooler".to_string(), "Supabase IPv4 Session Pooler".to_string()),
+                                                            ("proxy".to_string(), "Connection Proxy (Cloud SQL / RDS Proxy)".to_string()),
+                                                            ("ssh_tunnel".to_string(), "SSH Tunnel Connection".to_string()),
+                                                            ("unix_socket".to_string(), "Unix Socket / Local File Path".to_string()),
+                                                            ("env".to_string(), "Paste .env / DATABASE_URL Snippet".to_string()),
+                                                            ("uri".to_string(), "Raw Connection String (URI)".to_string()),
+                                                        ],
+                                                        searchable: false,
+                                                        compact: false,
+                                                        leading_icon: "link".to_string(),
+                                                        on_change: {
+                                                            let eng = connect_engine_value.clone();
+                                                            move |value: String| {
+                                                                let mut next = connect_cfg();
+                                                                next.conn_method = value.clone();
+                                                                if value == "tx_pool" { next.port = "6543".to_string(); }
+                                                                else if value == "supabase_pooler" {
+                                                                    connect_provider.set("supabase".to_string());
+                                                                    connect_engine.set("postgres".to_string());
+                                                                    next.port = "5432".to_string();
+                                                                }
+                                                                sync_uri(&next, &eng);
+                                                                connect_cfg.set(next);
+                                                            }
+                                                        },
+                                                    }
+                                                }
+
+                                                if cfg.conn_method == "supabase_pooler" {
+                                                    div { class: "db-create-grid-2",
+                                                        div { class: "field",
+                                                            label { "Supabase Project Ref" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "abcdefghijklmnopqrst",
+                                                                value: "{cfg.sb_ref}",
+                                                                oninput: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.sb_ref = e.value();
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "AWS Region" }
+                                                            StyledSelect {
+                                                                label: "AWS Region".to_string(),
+                                                                value: cfg.sb_region.clone(),
+                                                                options: vec![
+                                                                    ("us-east-1".to_string(), "us-east-1 (N. Virginia)".to_string()),
+                                                                    ("us-west-1".to_string(), "us-west-1 (N. California)".to_string()),
+                                                                    ("eu-central-1".to_string(), "eu-central-1 (Frankfurt)".to_string()),
+                                                                    ("eu-west-1".to_string(), "eu-west-1 (Ireland)".to_string()),
+                                                                    ("eu-west-2".to_string(), "eu-west-2 (London)".to_string()),
+                                                                    ("ap-southeast-1".to_string(), "ap-southeast-1 (Singapore)".to_string()),
+                                                                    ("ap-northeast-1".to_string(), "ap-northeast-1 (Tokyo)".to_string()),
+                                                                ],
+                                                                searchable: true,
+                                                                compact: false,
+                                                                leading_icon: "globe".to_string(),
+                                                                on_change: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |v: String| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.sb_region = v;
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Pooler Port" }
+                                                            StyledSelect {
+                                                                label: "Pooler Port".to_string(),
+                                                                value: cfg.port.clone(),
+                                                                options: vec![
+                                                                    ("5432".to_string(), "5432 (Session Pooler — recommended)".to_string()),
+                                                                    ("6543".to_string(), "6543 (Transaction Pooler)".to_string()),
+                                                                ],
+                                                                searchable: false,
+                                                                compact: false,
+                                                                leading_icon: "server".to_string(),
+                                                                on_change: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |v: String| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.port = v;
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Database Password" }
+                                                            input {
+                                                                class: "input mono",
+                                                                r#type: if cfg.reveal_secret { "text" } else { "password" },
+                                                                placeholder: "••••••••••••",
+                                                                value: "{cfg.password}",
+                                                                oninput: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.password = e.value();
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                    }
+                                                } else if cfg.conn_method == "unix_socket" {
+                                                    div { class: "field",
+                                                        label { "Unix Socket or Local Database File Path" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "/var/run/postgresql or C:\\data\\app.sqlite",
+                                                            value: "{cfg.socket_or_file}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.socket_or_file = e.value();
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                } else if cfg.conn_method == "env" {
+                                                    div { class: "field",
+                                                        label { "Paste .env / DATABASE_URL Snippet" }
+                                                        textarea {
+                                                            class: "input mono",
+                                                            rows: "3",
+                                                            placeholder: "DATABASE_URL=postgresql://user:pass@host:5432/postgres?sslmode=require",
+                                                            value: "{cfg.env_blob}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.env_blob = e.value();
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                } else if cfg.conn_method == "uri" {
+                                                    div { class: "field",
+                                                        label { "Connection URI" }
+                                                        input {
+                                                            id: "db-connect-uri",
+                                                            class: "input mono",
+                                                            r#type: if cfg.reveal_secret { "text" } else { "password" },
+                                                            placeholder: "{connect_provider_placeholder}",
+                                                            value: "{connect_uri}",
+                                                            oninput: move |event| {
+                                                                connect_error.set(String::new());
+                                                                connect_uri.set(event.value());
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    div { class: "db-create-grid-2",
+                                                        div { class: "field",
+                                                            label { "Host / Endpoint" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "db.internal.acme.com",
+                                                                value: "{cfg.host}",
+                                                                oninput: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.host = e.value();
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Port" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "5432",
+                                                                value: "{cfg.port}",
+                                                                oninput: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.port = e.value();
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Database Name" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "postgres",
+                                                                value: "{cfg.database}",
+                                                                oninput: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.database = e.value();
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Default Schema / Search Path" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "public",
+                                                                value: "{cfg.default_schema}",
+                                                                oninput: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.default_schema = e.value();
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                        if cfg.conn_method == "ssh_tunnel" {
+                                                            div { class: "field",
+                                                                label { "SSH Bastion Host (user@host:22)" }
+                                                                input {
+                                                                    class: "input mono",
+                                                                    placeholder: "bastion@jump.acme.com:22",
+                                                                    value: "{cfg.ssh_host}",
+                                                                    oninput: move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.ssh_host = e.value();
+                                                                        connect_cfg.set(next);
+                                                                    },
+                                                                }
+                                                            }
+                                                            div { class: "field",
+                                                                label { "SSH Private Key Path" }
+                                                                input {
+                                                                    class: "input mono",
+                                                                    placeholder: "~/.ssh/id_ed25519",
+                                                                    value: "{cfg.ssh_key_path}",
+                                                                    oninput: move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.ssh_key_path = e.value();
+                                                                        connect_cfg.set(next);
+                                                                    },
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
-                                        }
-                                        div { class: "field",
-                                            label { "Target engine" }
-                                            StyledSelect {
-                                                id: Some("db-connect-engine".to_string()),
-                                                label: "".to_string(),
-                                                value: connect_engine_value.clone(),
-                                                options: engine_options.clone(),
-                                                on_change: move |value: String| {
-                                                    connect_error.set(String::new());
-                                                    let st = studio.peek();
-                                                    let version = default_version_for(&st.catalog, &value);
-                                                    connect_engine.set(value);
-                                                    connect_version.set(version);
-                                                },
-                                                searchable: true,
-                                                leading_icon: "database".to_string(),
-                                                compact: false,
+                                        } else if tab == "auth" {
+                                            div { class: "db-create-section",
+                                                div { class: "db-create-section-head",
+                                                    div { class: "db-create-section-title", "Authentication & Role Access" }
+                                                    div { class: "muted", "Credentials, authentication mechanism, role, and read/write session permissions." }
+                                                }
+                                                div { class: "db-create-grid-2",
+                                                    div { class: "field",
+                                                        label { "Authentication Method" }
+                                                        StyledSelect {
+                                                            label: "Authentication Method".to_string(),
+                                                            value: cfg.auth_method.clone(),
+                                                            options: vec![
+                                                                ("scram-sha-256".to_string(), "SCRAM-SHA-256 (Recommended)".to_string()),
+                                                                ("password".to_string(), "Password Authentication".to_string()),
+                                                                ("md5".to_string(), "MD5 (Legacy)".to_string()),
+                                                                ("iam".to_string(), "IAM Token Authentication (AWS/GCP)".to_string()),
+                                                                ("mtls".to_string(), "Client Certificate (mTLS)".to_string()),
+                                                                ("kerberos".to_string(), "Kerberos / GSSAPI".to_string()),
+                                                                ("ldap".to_string(), "LDAP Authentication".to_string()),
+                                                                ("oauth".to_string(), "OAuth 2.0 / OIDC".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "shield".to_string(),
+                                                            on_change: move |v: String| {
+                                                                let mut next = connect_cfg();
+                                                                next.auth_method = v;
+                                                                connect_cfg.set(next);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Access Mode" }
+                                                        StyledSelect {
+                                                            label: "Access Mode".to_string(),
+                                                            value: cfg.access_mode.clone(),
+                                                            options: vec![
+                                                                ("read-only".to_string(), "Read-Only (Safe for Prod Import)".to_string()),
+                                                                ("read-write".to_string(), "Read-Write".to_string()),
+                                                                ("replication".to_string(), "Replication Stream".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "lock".to_string(),
+                                                            on_change: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |v: String| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.access_mode = v;
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Username" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "postgres",
+                                                            value: "{cfg.username}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.username = e.value();
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Password / Token" }
+                                                        div { class: "row gap-xs",
+                                                            input {
+                                                                class: "input mono",
+                                                                r#type: if cfg.reveal_secret { "text" } else { "password" },
+                                                                placeholder: "••••••••••••",
+                                                                value: "{cfg.password}",
+                                                                oninput: {
+                                                                    let eng = connect_engine_value.clone();
+                                                                    move |e| {
+                                                                        let mut next = connect_cfg();
+                                                                        next.password = e.value();
+                                                                        sync_uri(&next, &eng);
+                                                                        connect_cfg.set(next);
+                                                                    }
+                                                                },
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "btn btn-ghost btn-sm",
+                                                                onclick: move |_| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.reveal_secret = !next.reveal_secret;
+                                                                    connect_cfg.set(next);
+                                                                },
+                                                                if cfg.reveal_secret { "Hide" } else { "Show" }
+                                                            }
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Authentication Database" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "admin / postgres",
+                                                            value: "{cfg.auth_database}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.auth_database = e.value();
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Role / RBAC Scope" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "readonly_replicator",
+                                                            value: "{cfg.role}",
+                                                            oninput: move |e| {
+                                                                let mut next = connect_cfg();
+                                                                next.role = e.value();
+                                                                connect_cfg.set(next);
+                                                            },
+                                                        }
+                                                    }
+                                                }
                                             }
-                                        }
-                                        div { class: "field",
-                                            label { "Pinned version" }
-                                            StyledSelect {
-                                                id: Some("db-connect-version".to_string()),
-                                                label: "".to_string(),
-                                                value: connect_version_value.clone(),
-                                                options: connect_version_options.clone(),
-                                                on_change: move |value: String| connect_version.set(value),
-                                                searchable: true,
-                                                leading_icon: "key".to_string(),
-                                                compact: false,
+                                        } else if tab == "security" {
+                                            div { class: "db-create-section",
+                                                div { class: "db-create-section-head",
+                                                    div { class: "db-create-section-title", "SSL / TLS & Network Configuration" }
+                                                    div { class: "muted", "Transport encryption, mTLS certificates, hostname verification, and network routing." }
+                                                }
+                                                div { class: "db-create-grid-2",
+                                                    div { class: "field",
+                                                        label { "SSL / TLS Mode" }
+                                                        StyledSelect {
+                                                            label: "SSL Mode".to_string(),
+                                                            value: cfg.ssl_mode.clone(),
+                                                            options: vec![
+                                                                ("require".to_string(), "require (Encrypted TLS)".to_string()),
+                                                                ("verify-full".to_string(), "verify-full (CA + Hostname Verified)".to_string()),
+                                                                ("verify-ca".to_string(), "verify-ca (CA Verified)".to_string()),
+                                                                ("prefer".to_string(), "prefer (Opportunistic TLS)".to_string()),
+                                                                ("disable".to_string(), "disable (Local / Private Loopback Only)".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "shield".to_string(),
+                                                            on_change: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |v: String| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.ssl_mode = v;
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "TLS Minimum Version" }
+                                                        StyledSelect {
+                                                            label: "TLS Min Version".to_string(),
+                                                            value: cfg.tls_min_version.clone(),
+                                                            options: vec![
+                                                                ("1.3".to_string(), "TLS 1.3 (Strict)".to_string()),
+                                                                ("1.2".to_string(), "TLS 1.2 (Compatible)".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "lock".to_string(),
+                                                            on_change: move |v: String| {
+                                                                let mut next = connect_cfg();
+                                                                next.tls_min_version = v;
+                                                                connect_cfg.set(next);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Network Topology" }
+                                                        StyledSelect {
+                                                            label: "Network Topology".to_string(),
+                                                            value: cfg.network_access.clone(),
+                                                            options: vec![
+                                                                ("private".to_string(), "Private Network / VPC Endpoint".to_string()),
+                                                                ("public".to_string(), "Public Network (TLS Required)".to_string()),
+                                                                ("vpn".to_string(), "VPN / Tailscale / WireGuard".to_string()),
+                                                                ("peering".to_string(), "VPC Peering / PrivateLink".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "globe".to_string(),
+                                                            on_change: move |v: String| {
+                                                                let mut next = connect_cfg();
+                                                                next.network_access = v;
+                                                                connect_cfg.set(next);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Allowed IPs / VPC Subnet" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "10.0.0.0/16, 127.0.0.1/32",
+                                                            value: "{cfg.ip_allowlist}",
+                                                            oninput: move |e| {
+                                                                let mut next = connect_cfg();
+                                                                next.ip_allowlist = e.value();
+                                                                connect_cfg.set(next);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Root CA Certificate Path" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "/etc/ssl/certs/ca-root.pem",
+                                                            value: "{cfg.ssl_root_cert}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.ssl_root_cert = e.value();
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Client Certificate Path (mTLS)" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "/etc/ssl/certs/client.crt",
+                                                            value: "{cfg.ssl_client_cert}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.ssl_client_cert = e.value();
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Client Key Path (mTLS)" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "/etc/ssl/private/client.key",
+                                                            value: "{cfg.ssl_client_key}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut next = connect_cfg();
+                                                                    next.ssl_client_key = e.value();
+                                                                    sync_uri(&next, &eng);
+                                                                    connect_cfg.set(next);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Hostname Verification" }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: if cfg.verify_hostname { "db-toggle db-toggle-on" } else { "db-toggle" },
+                                                            onclick: move |_| {
+                                                                let mut next = connect_cfg();
+                                                                next.verify_hostname = !next.verify_hostname;
+                                                                connect_cfg.set(next);
+                                                            },
+                                                            span { class: "db-toggle-dot" }
+                                                            span { if cfg.verify_hostname { "Verify TLS server hostname" } else { "Skip hostname verification" } }
+                                                        }
+                                                    }
+                                                }
                                             }
-                                        }
-                                    }
-                                    div { class: "field",
-                                        label { "Connection URI" }
-                                        input {
-                                            id: "db-connect-uri",
-                                            class: "input mono",
-                                            placeholder: "{connect_provider_placeholder}",
-                                            value: "{connect_uri}",
-                                            oninput: move |event| {
-                                                connect_error.set(String::new());
-                                                connect_uri.set(event.value());
+                                        } else if tab == "pooling" {
+                                            div { class: "db-create-section",
+                                                div { class: "db-create-section-head",
+                                                    div { class: "db-create-section-title", "Connection Pool, Timeouts & Driver Protocol" }
+                                                    div { class: "muted", "Pool sizing, statement/socket timeouts, TCP keepalive, retry backoff, and wire protocol." }
+                                                }
+                                                div { class: "db-create-grid-2",
+                                                    div { class: "field",
+                                                        label { "Max / Min Connections" }
+                                                        div { class: "row gap-xs",
+                                                            input { class: "input mono", placeholder: "max: 20", value: "{cfg.pool_max}", oninput: move |e| { let mut n = connect_cfg(); n.pool_max = e.value(); connect_cfg.set(n); } }
+                                                            input { class: "input mono", placeholder: "min: 2", value: "{cfg.pool_min}", oninput: move |e| { let mut n = connect_cfg(); n.pool_min = e.value(); connect_cfg.set(n); } }
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Max Idle / Lifetime (sec)" }
+                                                        div { class: "row gap-xs",
+                                                            input { class: "input mono", placeholder: "idle: 300", value: "{cfg.pool_idle_timeout}", oninput: move |e| { let mut n = connect_cfg(); n.pool_idle_timeout = e.value(); connect_cfg.set(n); } }
+                                                            input { class: "input mono", placeholder: "max: 1800", value: "{cfg.pool_max_lifetime}", oninput: move |e| { let mut n = connect_cfg(); n.pool_max_lifetime = e.value(); connect_cfg.set(n); } }
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Connect Timeout (sec)" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "15",
+                                                            value: "{cfg.connect_timeout}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut n = connect_cfg();
+                                                                    n.connect_timeout = e.value();
+                                                                    sync_uri(&n, &eng);
+                                                                    connect_cfg.set(n);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Statement / Query Timeout (ms)" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "30000",
+                                                            value: "{cfg.statement_timeout_ms}",
+                                                            oninput: move |e| {
+                                                                let mut n = connect_cfg();
+                                                                n.statement_timeout_ms = e.value();
+                                                                connect_cfg.set(n);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "TCP Keepalive Interval (sec)" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "60",
+                                                            value: "{cfg.keepalive_secs}",
+                                                            oninput: move |e| {
+                                                                let mut n = connect_cfg();
+                                                                n.keepalive_secs = e.value();
+                                                                connect_cfg.set(n);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Retry Strategy & Attempts" }
+                                                        StyledSelect {
+                                                            label: "Backoff".to_string(),
+                                                            value: cfg.retry_backoff.clone(),
+                                                            options: vec![
+                                                                ("exponential".to_string(), "Exponential Backoff (3 retries)".to_string()),
+                                                                ("linear".to_string(), "Linear Backoff (3 retries)".to_string()),
+                                                                ("none".to_string(), "No Automatic Retry".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "rotate-clockwise".to_string(),
+                                                            on_change: move |v: String| {
+                                                                let mut n = connect_cfg();
+                                                                n.retry_backoff = v;
+                                                                connect_cfg.set(n);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Application Name" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "backwrite-studio",
+                                                            value: "{cfg.application_name}",
+                                                            oninput: {
+                                                                let eng = connect_engine_value.clone();
+                                                                move |e| {
+                                                                    let mut n = connect_cfg();
+                                                                    n.application_name = e.value();
+                                                                    sync_uri(&n, &eng);
+                                                                    connect_cfg.set(n);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Wire Protocol & Prepared Statements" }
+                                                        StyledSelect {
+                                                            label: "Protocol".to_string(),
+                                                            value: cfg.query_protocol.clone(),
+                                                            options: vec![
+                                                                ("binary_prepared".to_string(), "Binary Protocol + Prepared Statements".to_string()),
+                                                                ("simple_text".to_string(), "Simple Query Protocol (Pooler-Safe)".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "terminal".to_string(),
+                                                            on_change: move |v: String| {
+                                                                let mut n = connect_cfg();
+                                                                n.query_protocol = v;
+                                                                connect_cfg.set(n);
+                                                            },
+                                                        }
+                                                    }
+                                                }
                                             }
-                                        }
-                                        div { class: "auth-hint",
-                                            "{connect_provider_label} · {connect_provider_hint}. The source is opened read-only and copied into the new local instance."
-                                        }
-                                    }
-                                    div { class: "db-create-grid-2",
-                                        div { class: "field",
-                                            label { "Import mode" }
-                                            StyledSelect {
-                                                id: Some("db-connect-mode".to_string()),
-                                                label: "".to_string(),
-                                                value: connect_mode(),
-                                                options: connect_mode_options.clone(),
-                                                on_change: move |value: String| connect_mode.set(value),
-                                                searchable: false,
-                                                leading_icon: "rotate-clockwise".to_string(),
-                                                compact: false,
+                                        } else if tab == "init" {
+                                            div { class: "db-create-section",
+                                                div { class: "db-create-section-head",
+                                                    div { class: "db-create-section-title", "Initialization, Replication & Backup" }
+                                                    div { class: "muted", "Encoding, locale, extensions, replication mode, failover, and PITR backup schedule." }
+                                                }
+                                                div { class: "db-create-grid-2",
+                                                    div { class: "field",
+                                                        label { "Encoding / Timezone" }
+                                                        div { class: "row gap-xs",
+                                                            input { class: "input mono", placeholder: "UTF8", value: "{cfg.encoding}", oninput: move |e| { let mut n = connect_cfg(); n.encoding = e.value(); connect_cfg.set(n); } }
+                                                            input { class: "input mono", placeholder: "UTC", value: "{cfg.timezone}", oninput: move |e| { let mut n = connect_cfg(); n.timezone = e.value(); connect_cfg.set(n); } }
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Extensions (comma-separated)" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "pgvector, uuid-ossp, pg_stat_statements",
+                                                            value: "{cfg.extensions}",
+                                                            oninput: move |e| {
+                                                                let mut n = connect_cfg();
+                                                                n.extensions = e.value();
+                                                                connect_cfg.set(n);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Replication Mode" }
+                                                        StyledSelect {
+                                                            label: "Replication".to_string(),
+                                                            value: cfg.replication_mode.clone(),
+                                                            options: vec![
+                                                                ("none".to_string(), "Standalone / No Replication".to_string()),
+                                                                ("logical_wal".to_string(), "Logical Replication (WAL / CDC)".to_string()),
+                                                                ("read_replica".to_string(), "Read Replica Routing".to_string()),
+                                                                ("physical".to_string(), "Physical Streaming Replication".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "branch".to_string(),
+                                                            on_change: move |v: String| {
+                                                                let mut n = connect_cfg();
+                                                                n.replication_mode = v;
+                                                                connect_cfg.set(n);
+                                                            },
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Backup Schedule & Retention" }
+                                                        StyledSelect {
+                                                            label: "Backup".to_string(),
+                                                            value: cfg.backup_schedule.clone(),
+                                                            options: vec![
+                                                                ("daily_14d".to_string(), "Daily Snapshot + 14-Day Retention + PITR".to_string()),
+                                                                ("hourly_7d".to_string(), "Hourly Snapshot + 7-Day Retention".to_string()),
+                                                                ("weekly_30d".to_string(), "Weekly Snapshot + 30-Day Retention".to_string()),
+                                                                ("manual".to_string(), "Manual Snapshots Only".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "history".to_string(),
+                                                            on_change: move |v: String| {
+                                                                let mut n = connect_cfg();
+                                                                n.backup_schedule = v;
+                                                                connect_cfg.set(n);
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "field",
+                                                    label { "Initialization SQL Script (optional)" }
+                                                    textarea {
+                                                        class: "input mono",
+                                                        rows: "3",
+                                                        placeholder: "-- Optional SQL executed after local CoW instance initializes",
+                                                        value: "{cfg.init_sql}",
+                                                        oninput: move |e| {
+                                                            let mut n = connect_cfg();
+                                                            n.init_sql = e.value();
+                                                            connect_cfg.set(n);
+                                                        },
+                                                    }
+                                                }
                                             }
-                                        }
-                                        if connect_mode() == "bounded_subset" {
-                                            div { class: "field",
-                                                label { "Row limit" }
-                                                input {
-                                                    id: "db-connect-row-limit",
-                                                    class: "input mono",
-                                                    r#type: "number",
-                                                    min: "1",
-                                                    value: "{connect_row_limit}",
-                                                    oninput: move |event| connect_row_limit.set(event.value())
+                                        } else {
+                                            div { class: "db-create-section",
+                                                div { class: "db-create-section-head",
+                                                    div { class: "db-create-section-title", "Import Mode, Monitoring & Review" }
+                                                    div { class: "muted", "Choose how much data to mirror locally and verify the resolved connection before importing." }
+                                                }
+                                                div { class: "db-create-grid-2",
+                                                    div { class: "field",
+                                                        label { "Import / Copy Mode" }
+                                                        StyledSelect {
+                                                            id: Some("db-connect-mode".to_string()),
+                                                            label: "".to_string(),
+                                                            value: connect_mode(),
+                                                            options: connect_mode_options.clone(),
+                                                            on_change: move |value: String| connect_mode.set(value),
+                                                            searchable: false,
+                                                            leading_icon: "rotate-clockwise".to_string(),
+                                                            compact: false,
+                                                        }
+                                                    }
+                                                    if connect_mode() == "bounded_subset" {
+                                                        div { class: "field",
+                                                            label { "Row Limit per Table" }
+                                                            input {
+                                                                id: "db-connect-row-limit",
+                                                                class: "input mono",
+                                                                r#type: "number",
+                                                                min: "1",
+                                                                value: "{connect_row_limit}",
+                                                                oninput: move |event| connect_row_limit.set(event.value())
+                                                            }
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Wire PII Masking" }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: if connect_mask_pii() { "db-toggle db-toggle-on" } else { "db-toggle" },
+                                                            onclick: move |_| connect_mask_pii.set(!connect_mask_pii()),
+                                                            span { class: "db-toggle-dot" }
+                                                            span { if connect_mask_pii() { "Mask PII fields automatically on import" } else { "Copy raw values unmasked" } }
+                                                        }
+                                                    }
+                                                    div { class: "field",
+                                                        label { "Health & Slow-Query Monitoring" }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: if cfg.enable_monitoring { "db-toggle db-toggle-on" } else { "db-toggle" },
+                                                            onclick: move |_| {
+                                                                let mut n = connect_cfg();
+                                                                n.enable_monitoring = !n.enable_monitoring;
+                                                                connect_cfg.set(n);
+                                                            },
+                                                            span { class: "db-toggle-dot" }
+                                                            span { if cfg.enable_monitoring { "Track latency, health & slow queries" } else { "Minimal connection logging" } }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    if !connect_validation.is_empty() {
-                                        div { class: "alert alert-error", "{connect_validation}" }
-                                    }
-                                    if connect_name_conflict {
-                                        div { class: "alert alert-error", "An instance named '{connect_name().trim()}' already exists. Choose a different name." }
-                                    }
-                                    if !connect_error().is_empty() {
-                                        div { class: "alert alert-error", "{connect_error}" }
+
+                                        div { class: "db-advanced-panel", style: "margin-top: 12px;",
+                                            div { class: "db-advanced-row",
+                                                span { class: "muted", "Resolved target (redacted)" }
+                                                span { class: "mono", "{resolved_preview}" }
+                                            }
+                                            div { class: "db-advanced-row",
+                                                span { class: "muted", "Method · Auth · TLS" }
+                                                span { class: "mono", "{cfg.conn_method} · {cfg.auth_method} · sslmode={cfg.ssl_mode} (TLS {cfg.tls_min_version}+)" }
+                                            }
+                                        }
+                                        if !connect_validation.is_empty() {
+                                            div { class: "alert alert-error", style: "margin-top: 10px;", "{connect_validation}" }
+                                        }
+                                        if connect_name_conflict {
+                                            div { class: "alert alert-error", style: "margin-top: 10px;", "An instance named '{connect_name().trim()}' already exists. Choose a different name." }
+                                        }
+                                        if !connect_error().is_empty() {
+                                            div { class: "alert alert-error", style: "margin-top: 10px;", "{connect_error}" }
+                                        }
                                     }
                                 }
                             }
@@ -1821,7 +2675,7 @@ pub fn page(mut studio: Signal<StudioState>, active: Signal<Page>) -> Element {
                                                     "filter_where": null,
                                                     "since_days": null,
                                                     "row_limit": limit,
-                                                    "mask_pii": true,
+                                                    "mask_pii": connect_mask_pii(),
                                                 })
                                             }
                                             _ => json!({
@@ -2858,6 +3712,174 @@ pub fn page(mut studio: Signal<StudioState>, active: Signal<Page>) -> Element {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ConnectFormState {
+    active_tab: String,
+    conn_method: String,
+    host: String,
+    port: String,
+    database: String,
+    default_schema: String,
+    username: String,
+    password: String,
+    reveal_secret: bool,
+    auth_method: String,
+    auth_database: String,
+    role: String,
+    access_mode: String,
+    ssl_mode: String,
+    tls_min_version: String,
+    verify_hostname: bool,
+    ssl_root_cert: String,
+    ssl_client_cert: String,
+    ssl_client_key: String,
+    network_access: String,
+    ip_allowlist: String,
+    ssh_host: String,
+    ssh_key_path: String,
+    sb_ref: String,
+    sb_region: String,
+    socket_or_file: String,
+    env_blob: String,
+    pool_max: String,
+    pool_min: String,
+    pool_idle_timeout: String,
+    pool_max_lifetime: String,
+    connect_timeout: String,
+    statement_timeout_ms: String,
+    keepalive_secs: String,
+    retry_backoff: String,
+    application_name: String,
+    query_protocol: String,
+    encoding: String,
+    timezone: String,
+    extensions: String,
+    replication_mode: String,
+    backup_schedule: String,
+    init_sql: String,
+    enable_monitoring: bool,
+}
+
+impl Default for ConnectFormState {
+    fn default() -> Self {
+        Self {
+            active_tab: "general".to_string(),
+            conn_method: "direct".to_string(),
+            host: String::new(),
+            port: "5432".to_string(),
+            database: "postgres".to_string(),
+            default_schema: "public".to_string(),
+            username: "postgres".to_string(),
+            password: String::new(),
+            reveal_secret: false,
+            auth_method: "scram-sha-256".to_string(),
+            auth_database: String::new(),
+            role: String::new(),
+            access_mode: "read-only".to_string(),
+            ssl_mode: "require".to_string(),
+            tls_min_version: "1.3".to_string(),
+            verify_hostname: true,
+            ssl_root_cert: String::new(),
+            ssl_client_cert: String::new(),
+            ssl_client_key: String::new(),
+            network_access: "private".to_string(),
+            ip_allowlist: String::new(),
+            ssh_host: String::new(),
+            ssh_key_path: String::new(),
+            sb_ref: String::new(),
+            sb_region: "us-east-1".to_string(),
+            socket_or_file: String::new(),
+            env_blob: String::new(),
+            pool_max: "20".to_string(),
+            pool_min: "2".to_string(),
+            pool_idle_timeout: "300".to_string(),
+            pool_max_lifetime: "1800".to_string(),
+            connect_timeout: "15".to_string(),
+            statement_timeout_ms: "30000".to_string(),
+            keepalive_secs: "60".to_string(),
+            retry_backoff: "exponential".to_string(),
+            application_name: "backwrite-studio".to_string(),
+            query_protocol: "binary_prepared".to_string(),
+            encoding: "UTF8".to_string(),
+            timezone: "UTC".to_string(),
+            extensions: String::new(),
+            replication_mode: "none".to_string(),
+            backup_schedule: "daily_14d".to_string(),
+            init_sql: String::new(),
+            enable_monitoring: true,
+        }
+    }
+}
+
+fn default_port_for_engine(engine: &str) -> &'static str {
+    match engine {
+        "mysql" | "mariadb" => "3306",
+        "mongodb" => "27017",
+        "clickhouse" => "8123",
+        "valkey" => "6379",
+        "sqlite" | "duckdb" => "",
+        _ => "5432",
+    }
+}
+
+impl ConnectFormState {
+    fn build_uri(&self, engine: &str) -> String {
+        match self.conn_method.as_str() {
+            "supabase_pooler" => compose_supabase_pooler_uri(
+                &self.sb_ref,
+                &self.sb_region,
+                &self.port,
+                &self.password,
+            ),
+            "unix_socket" => normalize_local_file_uri(&self.socket_or_file),
+            "env" => extract_env_uri(&self.env_blob).unwrap_or_default(),
+            "uri" => String::new(),
+            _ => {
+                let mut base = compose_structured_uri(
+                    engine,
+                    &self.host,
+                    &self.port,
+                    &self.database,
+                    &self.username,
+                    &self.password,
+                    &self.ssl_mode,
+                );
+                if base.is_empty() {
+                    return base;
+                }
+                let mut extra: Vec<String> = Vec::new();
+                if !self.connect_timeout.trim().is_empty() {
+                    extra.push(format!("connect_timeout={}", self.connect_timeout.trim()));
+                }
+                if !self.application_name.trim().is_empty() && engine == "postgres" {
+                    extra.push(format!("application_name={}", self.application_name.trim()));
+                }
+                if self.access_mode == "read-only" && engine == "postgres" {
+                    extra.push("target_session_attrs=read-only".to_string());
+                }
+                if !self.ssl_root_cert.trim().is_empty() {
+                    extra.push(format!("sslrootcert={}", self.ssl_root_cert.trim()));
+                }
+                if !self.ssl_client_cert.trim().is_empty() {
+                    extra.push(format!("sslcert={}", self.ssl_client_cert.trim()));
+                }
+                if !self.ssl_client_key.trim().is_empty() {
+                    extra.push(format!("sslkey={}", self.ssl_client_key.trim()));
+                }
+                if !self.auth_database.trim().is_empty() && engine == "mongodb" {
+                    extra.push(format!("authSource={}", self.auth_database.trim()));
+                }
+                if !extra.is_empty() {
+                    let sep = if base.contains('?') { "&" } else { "?" };
+                    base.push_str(sep);
+                    base.push_str(&extra.join("&"));
+                }
+                base
             }
         }
     }
