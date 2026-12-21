@@ -236,17 +236,29 @@ pub enum PlatformTarget {
     /// Linux ARM64 (`linux-arm64`).
     #[serde(rename = "linux-arm64")]
     LinuxAarch64,
+    /// macOS Intel (`darwin-x64`).
+    #[serde(rename = "darwin-x64")]
+    MacosX86_64,
     /// macOS Apple Silicon (`darwin-arm64`).
     #[serde(rename = "darwin-arm64")]
     MacosAarch64,
+    /// Windows x86_64 (`windows-x64`).
+    #[serde(rename = "windows-x64")]
+    WindowsX86_64,
+    /// Windows ARM64 (`windows-arm64`).
+    #[serde(rename = "windows-arm64")]
+    WindowsAarch64,
 }
 
 impl PlatformTarget {
     /// All supported host targets.
-    pub const ALL: [PlatformTarget; 3] = [
+    pub const ALL: [PlatformTarget; 6] = [
         PlatformTarget::LinuxX86_64,
         PlatformTarget::LinuxAarch64,
+        PlatformTarget::MacosX86_64,
         PlatformTarget::MacosAarch64,
+        PlatformTarget::WindowsX86_64,
+        PlatformTarget::WindowsAarch64,
     ];
 
     /// Detects the current host platform target.
@@ -257,7 +269,10 @@ impl PlatformTarget {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => Ok(Self::LinuxX86_64),
             ("linux", "aarch64") => Ok(Self::LinuxAarch64),
+            ("macos", "x86_64") => Ok(Self::MacosX86_64),
             ("macos", "aarch64") => Ok(Self::MacosAarch64),
+            ("windows", "x86_64") => Ok(Self::WindowsX86_64),
+            ("windows", "aarch64") => Ok(Self::WindowsAarch64),
             (os, arch) => Err(EngineError::UnsupportedPlatform { os, arch }),
         }
     }
@@ -267,7 +282,10 @@ impl PlatformTarget {
         match self {
             Self::LinuxX86_64 => "linux-x64",
             Self::LinuxAarch64 => "linux-arm64",
+            Self::MacosX86_64 => "darwin-x64",
             Self::MacosAarch64 => "darwin-arm64",
+            Self::WindowsX86_64 => "windows-x64",
+            Self::WindowsAarch64 => "windows-arm64",
         }
     }
 }
@@ -412,7 +430,10 @@ pub struct TargetDigests {
     /// SHA-256 hex digest for `linux-arm64`.
     pub linux_arm64: Option<&'static str>,
     /// SHA-256 hex digest for `darwin-arm64`.
+    pub darwin_x64: Option<&'static str>,
     pub darwin_arm64: Option<&'static str>,
+    pub windows_x64: Option<&'static str>,
+    pub windows_arm64: Option<&'static str>,
 }
 
 impl TargetDigests {
@@ -421,7 +442,10 @@ impl TargetDigests {
     pub const UNSET: Self = Self {
         linux_x64: None,
         linux_arm64: None,
+        darwin_x64: None,
         darwin_arm64: None,
+        windows_x64: None,
+        windows_arm64: None,
     };
 
     /// Looks up the pinned SHA-256 digest for `platform` via an exhaustive match.
@@ -429,7 +453,10 @@ impl TargetDigests {
         match platform {
             PlatformTarget::LinuxX86_64 => self.linux_x64,
             PlatformTarget::LinuxAarch64 => self.linux_arm64,
+            PlatformTarget::MacosX86_64 => self.darwin_x64,
             PlatformTarget::MacosAarch64 => self.darwin_arm64,
+            PlatformTarget::WindowsX86_64 => self.windows_x64,
+            PlatformTarget::WindowsAarch64 => self.windows_arm64,
         }
     }
 }

@@ -170,7 +170,11 @@ async fn resolve_upstream_artifact(
             let target = match platform {
                 PlatformTarget::LinuxX86_64 => "x86_64-unknown-linux-gnu",
                 PlatformTarget::LinuxAarch64 => "aarch64-unknown-linux-gnu",
+                PlatformTarget::MacosX86_64 => "x86_64-apple-darwin",
                 PlatformTarget::MacosAarch64 => "aarch64-apple-darwin",
+                PlatformTarget::WindowsX86_64 | PlatformTarget::WindowsAarch64 => {
+                    "x86_64-pc-windows-msvc"
+                }
             };
             let url = format!(
                 "https://github.com/theseus-rs/postgresql-binaries/releases/download/{tag}/postgresql-{tag}-{target}.tar.gz"
@@ -195,7 +199,9 @@ async fn resolve_upstream_artifact(
             let suffix = match platform {
                 PlatformTarget::LinuxX86_64 => "linux-glibc2.28-x86_64.tar.xz",
                 PlatformTarget::LinuxAarch64 => "linux-glibc2.28-aarch64.tar.xz",
+                PlatformTarget::MacosX86_64 => "macos15-x86_64.tar.gz",
                 PlatformTarget::MacosAarch64 => "macos15-arm64.tar.gz",
+                PlatformTarget::WindowsX86_64 | PlatformTarget::WindowsAarch64 => "winx64.zip",
             };
             let major_minor = release
                 .full_version
@@ -228,14 +234,20 @@ async fn resolve_upstream_artifact(
             })
         }
         EngineKind::Mariadb => {
-            if platform != PlatformTarget::LinuxX86_64 {
-                return Err(unsupported_platform(release, platform));
-            }
-            let dir = "bintar-linux-systemd-x86_64";
-            let filename = format!(
-                "mariadb-{}-linux-systemd-x86_64.tar.gz",
-                release.full_version
-            );
+            let (dir, filename) = match platform {
+                PlatformTarget::LinuxX86_64 => (
+                    "bintar-linux-systemd-x86_64",
+                    format!(
+                        "mariadb-{}-linux-systemd-x86_64.tar.gz",
+                        release.full_version
+                    ),
+                ),
+                PlatformTarget::WindowsX86_64 | PlatformTarget::WindowsAarch64 => (
+                    "winx64-packages",
+                    format!("mariadb-{}-winx64.zip", release.full_version),
+                ),
+                _ => return Err(unsupported_platform(release, platform)),
+            };
             let base = format!(
                 "https://archive.mariadb.org/mariadb-{}/{dir}",
                 release.full_version
@@ -261,12 +273,21 @@ async fn resolve_upstream_artifact(
             let platform_slug = match platform {
                 PlatformTarget::LinuxX86_64 => "linux-amd64",
                 PlatformTarget::LinuxAarch64 => "linux-arm64",
+                PlatformTarget::MacosX86_64 => "osx-universal",
                 PlatformTarget::MacosAarch64 => "osx-arm64",
+                PlatformTarget::WindowsX86_64 => "windows-amd64",
+                PlatformTarget::WindowsAarch64 => "windows-arm64",
             };
-            let filename = if release.full_version.starts_with("2.") {
-                format!("duckdb-cli-{platform_slug}.tar.gz")
-            } else {
+            let filename = if matches!(
+                platform,
+                PlatformTarget::WindowsX86_64
+                    | PlatformTarget::WindowsAarch64
+                    | PlatformTarget::MacosX86_64
+            ) || !release.full_version.starts_with("2.")
+            {
                 format!("duckdb_cli-{platform_slug}.zip")
+            } else {
+                format!("duckdb-cli-{platform_slug}.tar.gz")
             };
             let url = format!(
                 "https://github.com/duckdb/duckdb/releases/download/v{}/{filename}",
@@ -311,9 +332,7 @@ async fn resolve_upstream_artifact(
             let platform_slug = match platform {
                 PlatformTarget::LinuxX86_64 => "noble-x86_64",
                 PlatformTarget::LinuxAarch64 => "noble-arm64",
-                PlatformTarget::MacosAarch64 => {
-                    return Err(unsupported_platform(release, platform))
-                }
+                _ => return Err(unsupported_platform(release, platform)),
             };
             let filename = format!("valkey-{}-{platform_slug}.tar.gz", release.full_version);
             let url = format!("https://download.valkey.io/releases/{filename}");
@@ -343,9 +362,16 @@ async fn resolve_upstream_artifact(
                     "linux/mongodb-linux-aarch64-ubuntu2204-{}.tgz",
                     release.full_version
                 ),
+                PlatformTarget::MacosX86_64 => {
+                    format!("osx/mongodb-macos-x86_64-{}.tgz", release.full_version)
+                }
                 PlatformTarget::MacosAarch64 => {
                     format!("osx/mongodb-macos-aarch64-{}.tgz", release.full_version)
                 }
+                PlatformTarget::WindowsX86_64 | PlatformTarget::WindowsAarch64 => format!(
+                    "windows/mongodb-windows-x86_64-{}.zip",
+                    release.full_version
+                ),
             };
             let filename = file_name_from_url(&path);
             let url = format!("https://fastdl.mongodb.org/{path}");
@@ -369,9 +395,7 @@ async fn resolve_upstream_artifact(
             let arch = match platform {
                 PlatformTarget::LinuxX86_64 => "amd64",
                 PlatformTarget::LinuxAarch64 => "arm64",
-                PlatformTarget::MacosAarch64 => {
-                    return Err(unsupported_platform(release, platform))
-                }
+                _ => return Err(unsupported_platform(release, platform)),
             };
             let channel = if release.upstream_lts {
                 "lts"

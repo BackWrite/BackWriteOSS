@@ -446,7 +446,10 @@ fn build(all: bool, plan: &Path, out: &Path) -> Result<()> {
         let platform = match upstream.platform.as_str() {
             "linux-x64" => bw_engine::catalog::PlatformTarget::LinuxX86_64,
             "linux-arm64" => bw_engine::catalog::PlatformTarget::LinuxAarch64,
+            "darwin-x64" => bw_engine::catalog::PlatformTarget::MacosX86_64,
             "darwin-arm64" => bw_engine::catalog::PlatformTarget::MacosAarch64,
+            "windows-x64" => bw_engine::catalog::PlatformTarget::WindowsX86_64,
+            "windows-arm64" => bw_engine::catalog::PlatformTarget::WindowsAarch64,
             _ => bail!("unsupported release target"),
         };
         let sbom = out.join(format!("{filename}.cdx.json"));

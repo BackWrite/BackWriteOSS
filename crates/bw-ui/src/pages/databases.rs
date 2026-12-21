@@ -560,7 +560,20 @@ pub fn page(mut studio: Signal<StudioState>, active: Signal<Page>) -> Element {
     let create_progress = use_signal(|| None::<Value>);
     let mut create_source_mode = use_signal(|| "empty".to_string());
     let mut import_provider = use_signal(|| "neon".to_string());
+    let mut import_conn_method = use_signal(|| "uri".to_string());
     let mut import_uri = use_signal(String::new);
+    let mut import_uri_reveal = use_signal(|| false);
+    let mut import_host = use_signal(String::new);
+    let mut import_port = use_signal(|| "5432".to_string());
+    let mut import_dbname = use_signal(|| "postgres".to_string());
+    let mut import_user = use_signal(|| "postgres".to_string());
+    let mut import_password = use_signal(String::new);
+    let mut import_ssl = use_signal(|| "require".to_string());
+    let mut import_sb_ref = use_signal(String::new);
+    let mut import_sb_region = use_signal(|| "us-east-1".to_string());
+    let mut import_sb_pool = use_signal(|| "5432".to_string());
+    let mut import_env_blob = use_signal(String::new);
+    let mut import_file_path = use_signal(String::new);
     let mut import_mode = use_signal(|| "full_mirror".to_string());
     let mut import_row_limit = use_signal(|| "1000".to_string());
     let mut import_mask_pii = use_signal(|| true);
@@ -2276,17 +2289,246 @@ pub fn page(mut studio: Signal<StudioState>, active: Signal<Page>) -> Element {
                                                         }
                                                     }
                                                 }
-                                                div { class: "field",
-                                                    label { "Production connection URI" }
-                                                    input {
-                                                        class: "input mono",
-                                                        r#type: "password",
-                                                        autocomplete: "off",
-                                                        placeholder: "{import_provider_placeholder}",
-                                                        value: "{import_uri}",
-                                                        oninput: move |event| import_uri.set(event.value()),
+                                                    div { class: "field",
+                                                        label { "Connection method" }
+                                                        StyledSelect {
+                                                            label: "Connection method".to_string(),
+                                                            value: import_conn_method(),
+                                                            options: vec![
+                                                                ("uri".to_string(), "Connection String (URI)".to_string()),
+                                                                ("fields".to_string(), "Host, Port & Credentials".to_string()),
+                                                                ("supabase_pooler".to_string(), "Supabase IPv4 Session Pooler".to_string()),
+                                                                ("env".to_string(), "Paste .env / DATABASE_URL".to_string()),
+                                                                ("file".to_string(), "Local File / Unix Socket".to_string()),
+                                                            ],
+                                                            searchable: false,
+                                                            compact: false,
+                                                            leading_icon: "link".to_string(),
+                                                            on_change: move |value: String| {
+                                                                import_conn_method.set(value.clone());
+                                                                if value == "supabase_pooler" {
+                                                                    import_provider.set("supabase".to_string());
+                                                                    create_engine.set("postgres".to_string());
+                                                                }
+                                                            },
+                                                        }
                                                     }
-                                                    div { class: "field-hint", "{import_provider_hint}. Paste the full provider connection string. It is sent only to your local daemon and is redacted from receipts and logs." }
+                                                if import_conn_method() == "uri" {
+                                                    div { class: "field",
+                                                        label { "Production connection URI" }
+                                                        div { class: "db-create-grid-2",
+                                                            input {
+                                                                class: "input mono",
+                                                                r#type: if import_uri_reveal() { "text" } else { "password" },
+                                                                autocomplete: "off",
+                                                                placeholder: "{import_provider_placeholder}",
+                                                                value: "{import_uri}",
+                                                                oninput: move |event| import_uri.set(event.value()),
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "btn btn-ghost",
+                                                                onclick: move |_| import_uri_reveal.set(!import_uri_reveal()),
+                                                                if import_uri_reveal() { "Hide URI" } else { "Show URI" }
+                                                            }
+                                                        }
+                                                        div { class: "field-hint", "{import_provider_hint}. Paste the full provider connection string. It is sent only to your local daemon and is redacted from receipts and logs." }
+                                                    }
+                                                } else if import_conn_method() == "fields" {
+                                                    div { class: "db-create-grid-2",
+                                                        div { class: "field",
+                                                            label { "Hostname" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "db.example.com",
+                                                                value: "{import_host}",
+                                                                oninput: move |event| {
+                                                                    let v = event.value();
+                                                                    import_host.set(v.clone());
+                                                                    import_uri.set(compose_structured_uri(&create_engine(), &v, &import_port(), &import_dbname(), &import_user(), &import_password(), &import_ssl()));
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Port" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "5432",
+                                                                value: "{import_port}",
+                                                                oninput: move |event| {
+                                                                    let v = event.value();
+                                                                    import_port.set(v.clone());
+                                                                    import_uri.set(compose_structured_uri(&create_engine(), &import_host(), &v, &import_dbname(), &import_user(), &import_password(), &import_ssl()));
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Database name" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "postgres",
+                                                                value: "{import_dbname}",
+                                                                oninput: move |event| {
+                                                                    let v = event.value();
+                                                                    import_dbname.set(v.clone());
+                                                                    import_uri.set(compose_structured_uri(&create_engine(), &import_host(), &import_port(), &v, &import_user(), &import_password(), &import_ssl()));
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Username" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "postgres",
+                                                                value: "{import_user}",
+                                                                oninput: move |event| {
+                                                                    let v = event.value();
+                                                                    import_user.set(v.clone());
+                                                                    import_uri.set(compose_structured_uri(&create_engine(), &import_host(), &import_port(), &import_dbname(), &v, &import_password(), &import_ssl()));
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Password" }
+                                                            input {
+                                                                class: "input mono",
+                                                                r#type: "password",
+                                                                autocomplete: "off",
+                                                                placeholder: "Database password",
+                                                                value: "{import_password}",
+                                                                oninput: move |event| {
+                                                                    let v = event.value();
+                                                                    import_password.set(v.clone());
+                                                                    import_uri.set(compose_structured_uri(&create_engine(), &import_host(), &import_port(), &import_dbname(), &import_user(), &v, &import_ssl()));
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "SSL / TLS mode" }
+                                                            StyledSelect {
+                                                                label: "SSL mode".to_string(),
+                                                                value: import_ssl(),
+                                                                options: vec![
+                                                                    ("require".to_string(), "require (TLS encrypted · Recommended)".to_string()),
+                                                                    ("verify-full".to_string(), "verify-full (Strict CA)".to_string()),
+                                                                    ("prefer".to_string(), "prefer".to_string()),
+                                                                    ("disable".to_string(), "disable (Local / VPN only)".to_string()),
+                                                                ],
+                                                                searchable: false,
+                                                                compact: false,
+                                                                leading_icon: "padlock".to_string(),
+                                                                on_change: move |v: String| {
+                                                                    import_ssl.set(v.clone());
+                                                                    import_uri.set(compose_structured_uri(&create_engine(), &import_host(), &import_port(), &import_dbname(), &import_user(), &import_password(), &v));
+                                                                },
+                                                            }
+                                                        }
+                                                    }
+                                                } else if import_conn_method() == "supabase_pooler" {
+                                                    div { class: "db-create-grid-2",
+                                                        div { class: "field",
+                                                            label { "Supabase Project Ref" }
+                                                            input {
+                                                                class: "input mono",
+                                                                placeholder: "yuqkdpirrzyhazrahkci",
+                                                                value: "{import_sb_ref}",
+                                                                oninput: move |event| {
+                                                                    let v = event.value();
+                                                                    import_sb_ref.set(v.clone());
+                                                                    import_uri.set(compose_supabase_pooler_uri(&v, &import_sb_region(), &import_sb_pool(), &import_password()));
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "AWS Region" }
+                                                            StyledSelect {
+                                                                label: "Region".to_string(),
+                                                                value: import_sb_region(),
+                                                                options: vec![
+                                                                    ("us-east-1".to_string(), "us-east-1 (N. Virginia)".to_string()),
+                                                                    ("us-west-1".to_string(), "us-west-1 (N. California)".to_string()),
+                                                                    ("eu-west-1".to_string(), "eu-west-1 (Ireland)".to_string()),
+                                                                    ("eu-central-1".to_string(), "eu-central-1 (Frankfurt)".to_string()),
+                                                                    ("ap-southeast-1".to_string(), "ap-southeast-1 (Singapore)".to_string()),
+                                                                    ("ap-south-1".to_string(), "ap-south-1 (Mumbai)".to_string()),
+                                                                ],
+                                                                searchable: false,
+                                                                compact: false,
+                                                                leading_icon: "globe".to_string(),
+                                                                on_change: move |v: String| {
+                                                                    import_sb_region.set(v.clone());
+                                                                    import_uri.set(compose_supabase_pooler_uri(&import_sb_ref(), &v, &import_sb_pool(), &import_password()));
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Pooler port" }
+                                                            StyledSelect {
+                                                                label: "Pooler port".to_string(),
+                                                                value: import_sb_pool(),
+                                                                options: vec![
+                                                                    ("5432".to_string(), "Session Pooler (:5432 · IPv4)".to_string()),
+                                                                    ("6543".to_string(), "Transaction Pooler (:6543)".to_string()),
+                                                                ],
+                                                                searchable: false,
+                                                                compact: false,
+                                                                leading_icon: "database".to_string(),
+                                                                on_change: move |v: String| {
+                                                                    import_sb_pool.set(v.clone());
+                                                                    import_uri.set(compose_supabase_pooler_uri(&import_sb_ref(), &import_sb_region(), &v, &import_password()));
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "field",
+                                                            label { "Database Password" }
+                                                            input {
+                                                                class: "input mono",
+                                                                r#type: "password",
+                                                                autocomplete: "off",
+                                                                placeholder: "Supabase DB password",
+                                                                value: "{import_password}",
+                                                                oninput: move |event| {
+                                                                    let v = event.value();
+                                                                    import_password.set(v.clone());
+                                                                    import_uri.set(compose_supabase_pooler_uri(&import_sb_ref(), &import_sb_region(), &import_sb_pool(), &v));
+                                                                },
+                                                            }
+                                                        }
+                                                    }
+                                                    div { class: "field-hint", "Uses Supabase's IPv4-compatible Supavisor pooler so IPv4-only Wi-Fi and corporate networks connect cleanly." }
+                                                } else if import_conn_method() == "env" {
+                                                    div { class: "field",
+                                                        label { "Paste .env snippet (DATABASE_URL / POSTGRES_URL / MYSQL_URL)" }
+                                                        textarea {
+                                                            class: "input mono",
+                                                            rows: "3",
+                                                            placeholder: "DATABASE_URL=\"postgresql://user:pass@host:5432/postgres?sslmode=require\"",
+                                                            value: "{import_env_blob}",
+                                                            oninput: move |event| {
+                                                                let v = event.value();
+                                                                import_env_blob.set(v.clone());
+                                                                if let Some(found) = extract_env_uri(&v) {
+                                                                    import_uri.set(found);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                } else {
+                                                    div { class: "field",
+                                                        label { "Local database file or Unix socket path" }
+                                                        input {
+                                                            class: "input mono",
+                                                            placeholder: "/path/to/app.sqlite or C:\\data\\analytics.duckdb",
+                                                            value: "{import_file_path}",
+                                                            oninput: move |event| {
+                                                                let v = event.value();
+                                                                import_file_path.set(v.clone());
+                                                                import_uri.set(normalize_local_file_uri(&v));
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "field",
                                                     if !import_uri().trim().is_empty() {
                                                         div { class: "field-hint mono", "Preview: {crate::branch_model::masked_uri(&import_uri())}" }
                                                     }
@@ -2618,5 +2860,103 @@ pub fn page(mut studio: Signal<StudioState>, active: Signal<Page>) -> Element {
                 }
             }
         }
+    }
+}
+
+fn compose_structured_uri(
+    engine: &str,
+    host: &str,
+    port: &str,
+    dbname: &str,
+    user: &str,
+    password: &str,
+    ssl: &str,
+) -> String {
+    let host = host.trim();
+    if host.is_empty() {
+        return String::new();
+    }
+    let scheme = match engine {
+        "mysql" | "mariadb" => "mysql",
+        "mongodb" => "mongodb",
+        "clickhouse" => "https",
+        "valkey" => "redis",
+        _ => "postgresql",
+    };
+    let port_seg = if port.trim().is_empty() {
+        String::new()
+    } else {
+        format!(":{}", port.trim())
+    };
+    let auth = match (user.trim().is_empty(), password.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("{}@", user.trim()),
+        (true, false) => format!(":{password}@"),
+        (false, false) => format!("{}:{password}@", user.trim()),
+    };
+    let db_seg = if dbname.trim().is_empty() {
+        String::new()
+    } else {
+        format!("/{}", dbname.trim().trim_start_matches('/'))
+    };
+    let query = if scheme == "postgresql" && !ssl.trim().is_empty() {
+        format!("?sslmode={}", ssl.trim())
+    } else {
+        String::new()
+    };
+    format!("{scheme}://{auth}{host}{port_seg}{db_seg}{query}")
+}
+
+fn compose_supabase_pooler_uri(
+    project_ref: &str,
+    region: &str,
+    port: &str,
+    password: &str,
+) -> String {
+    let pref = project_ref.trim();
+    if pref.is_empty() {
+        return String::new();
+    }
+    let reg = if region.trim().is_empty() {
+        "us-east-1"
+    } else {
+        region.trim()
+    };
+    let p = if port.trim().is_empty() {
+        "5432"
+    } else {
+        port.trim()
+    };
+    format!("postgresql://postgres.{pref}:{password}@aws-0-{reg}.pooler.supabase.com:{p}/postgres?sslmode=require")
+}
+
+fn extract_env_uri(blob: &str) -> Option<String> {
+    for line in blob.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let candidate = trimmed
+            .split_once('=')
+            .map(|(_, rhs)| rhs.trim())
+            .unwrap_or(trimmed)
+            .trim_matches('"')
+            .trim_matches('\'');
+        if candidate.contains("://") {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn normalize_local_file_uri(path: &str) -> String {
+    let clean = path.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    if clean.starts_with("file://") {
+        clean.to_string()
+    } else {
+        format!("file://{clean}")
     }
 }
