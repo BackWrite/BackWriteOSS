@@ -292,7 +292,7 @@ pub struct EngineMatrixEntry {
 }
 
 /// Single-source-of-truth platform release matrix (`crates/bw-trust/platform-matrix.json`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlatformMatrix {
     pub schema_version: u32,
@@ -305,8 +305,7 @@ impl PlatformMatrix {
     pub fn embedded() -> &'static Self {
         static MATRIX: OnceLock<PlatformMatrix> = OnceLock::new();
         MATRIX.get_or_init(|| {
-            serde_json::from_str(include_str!("../platform-matrix.json"))
-                .expect("embedded crates/bw-trust/platform-matrix.json must be valid JSON")
+            serde_json::from_str(include_str!("../platform-matrix.json")).unwrap_or_default()
         })
     }
 

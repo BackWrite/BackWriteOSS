@@ -138,7 +138,6 @@ fn sweep_stale_staging(target: &Path) {
 }
 
 fn recover_locked(target: &Path, previous: &Path) -> EngineResult<()> {
-    sweep_stale_staging(target);
     let target_exists = directory_exists(target)?;
     if directory_exists(previous)? {
         if target_exists {
@@ -157,6 +156,7 @@ fn recover_locked(target: &Path, previous: &Path) -> EngineResult<()> {
 
 pub(crate) fn recover(target: &Path) -> EngineResult<()> {
     let _guard = lock(target)?;
+    sweep_stale_staging(target);
     recover_locked(target, &sibling(target, ".previous")?)
 }
 

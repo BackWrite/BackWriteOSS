@@ -820,62 +820,46 @@ fn prepare_mariadb_runtime(stage: &Path, bin_dir: &Path) -> EngineResult<()> {
                 .map_err(|e| EngineError::io(format!("copy {}", installer.display()), e))?;
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return Ok(());
-    }
     #[cfg(target_os = "linux")]
-    let lib_dir = stage.join("lib");
-    fs::create_dir_all(&lib_dir).map_err(|e| EngineError::io("create lib dir", e))?;
-    let target = lib_dir.join("libcrypt.so.1");
-    if target.exists() || fs::symlink_metadata(&target).is_ok() {
-        return Ok(());
-    }
-    let host_dirs = [
-        "/lib64",
-        "/usr/lib64",
-        "/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu",
-        "/lib/aarch64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-    ];
-    for dir in host_dirs {
-        let source = Path::new(dir).join("libcrypt.so.1");
-        if source.exists() {
-            #[cfg(unix)]
-            {
+    {
+        let lib_dir = stage.join("lib");
+        fs::create_dir_all(&lib_dir).map_err(|e| EngineError::io("create lib dir", e))?;
+        let target = lib_dir.join("libcrypt.so.1");
+        if target.exists() || fs::symlink_metadata(&target).is_ok() {
+            return Ok(());
+        }
+        let host_dirs = [
+            "/lib64",
+            "/usr/lib64",
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib/x86_64-linux-gnu",
+            "/lib/aarch64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+        ];
+        for dir in host_dirs {
+            let source = Path::new(dir).join("libcrypt.so.1");
+            if source.exists() {
                 std::os::unix::fs::symlink(&source, &target)
                     .map_err(|e| EngineError::io(format!("symlink {}", target.display()), e))?;
+                return Ok(());
             }
-            #[cfg(not(unix))]
-            {
-                let _ = (&source, &target);
+        }
+        let host_libcrypt_v2 = host_dirs
+            .iter()
+            .map(|dir| Path::new(dir).join("libcrypt.so.2"))
+            .find(|source| source.exists());
+        if let Some(source) = host_libcrypt_v2 {
+            // Fedora-style hosts ship only libxcrypt's libcrypt.so.2, which does not
+            // export crypt@GLIBC_2.2.5 required by MariaDB 11.4. Use the embedded
+            // compatibility shim when available; it also exports crypt@XCRYPT_2.0.
+            #[cfg(target_arch = "x86_64")]
+            if !MARIADB_LIBCRYPT_COMPAT.is_empty() {
+                fs::write(&target, MARIADB_LIBCRYPT_COMPAT)
+                    .map_err(|e| EngineError::io(format!("write {}", target.display()), e))?;
+                return Ok(());
             }
-            return Ok(());
-        }
-    }
-    let host_libcrypt_v2 = host_dirs
-        .iter()
-        .map(|dir| Path::new(dir).join("libcrypt.so.2"))
-        .find(|source| source.exists());
-    if let Some(source) = host_libcrypt_v2 {
-        // Fedora-style hosts ship only libxcrypt's libcrypt.so.2, which does not
-        // export crypt@GLIBC_2.2.5 required by MariaDB 11.4. Use the embedded
-        // compatibility shim when available; it also exports crypt@XCRYPT_2.0.
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if !MARIADB_LIBCRYPT_COMPAT.is_empty() {
-            fs::write(&target, MARIADB_LIBCRYPT_COMPAT)
-                .map_err(|e| EngineError::io(format!("write {}", target.display()), e))?;
-            return Ok(());
-        }
-        #[cfg(unix)]
-        {
             std::os::unix::fs::symlink(&source, &target)
                 .map_err(|e| EngineError::io(format!("symlink {}", target.display()), e))?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (&source, &target);
         }
     }
     Ok(())
