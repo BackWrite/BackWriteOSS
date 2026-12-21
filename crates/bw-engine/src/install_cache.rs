@@ -122,7 +122,23 @@ fn sync_parent(target: &Path) -> EngineResult<()> {
     Ok(())
 }
 
+fn sweep_stale_staging(target: &Path) {
+    let Some(parent) = target.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".engine-staging-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn recover_locked(target: &Path, previous: &Path) -> EngineResult<()> {
+    sweep_stale_staging(target);
     let target_exists = directory_exists(target)?;
     if directory_exists(previous)? {
         if target_exists {

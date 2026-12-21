@@ -37,7 +37,7 @@ async fn execute(mut command: Command) -> EngineResult<()> {
 fn cached(bin_dir: &Path, names: &[&str]) -> EngineResult<std::path::PathBuf> {
     names
         .iter()
-        .map(|name| bin_dir.join(name))
+        .map(|name| crate::drivers::resolve_cached_binary(bin_dir, name))
         .find(|p| p.is_file())
         .ok_or_else(|| {
             failure(format!(

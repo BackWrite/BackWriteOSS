@@ -180,6 +180,17 @@ jobs:
           ./win-stage/bw.exe --version
           ./win-stage/bw.exe doctor --json
           ls -lh dist/Backwrite-Studio-windows-x86_64.exe
+      - name: Build Modern Windows Setup Installer (NSIS MUI2)
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $ver = $tag.TrimStart("v")
+          if (-not $ver -or $ver -eq "main") { $ver = "0.1.0" }
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
+          & $makensis "/DPRODUCT_VERSION=$ver" "packaging\windows\backwrite-studio-setup.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }
+          ls -lh dist/Backwrite-Studio-Setup-windows-x86_64.exe
       - name: Zip Windows Desktop App bundle
         shell: pwsh
         run: Compress-Archive -Path win-stage\* -DestinationPath dist/Backwrite-Studio-windows-x86_64.zip
@@ -221,7 +232,7 @@ jobs:
             ### What's Included in This Release
             - **Linux x86_64:** `.rpm` (Fedora / RHEL / openSUSE), `.deb` (Ubuntu / Debian), `.AppImage`, and `.tar.zst` archive
             - **macOS (Apple Silicon arm64):** `.dmg` and `.tar.zst` archive
-            - **Windows x86_64:** native `.exe` and `.zip` archive
+            - **Windows x86_64:** `Backwrite-Studio-Setup-windows-x86_64.exe` (modern guided Setup Installer with Start Menu/Desktop shortcuts, `bw` CLI in `PATH`, and `~/.backwrite` initialization), standalone portable `.exe`, and `.zip` archive
             - **Integrity:** `SHA256SUMS.txt` covering every release binary and package
 
             ### Highlights

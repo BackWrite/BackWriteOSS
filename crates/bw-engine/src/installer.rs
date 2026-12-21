@@ -1045,7 +1045,9 @@ fn extract_sqlite_zip_safe(archive_path: &Path, dest_bin_dir: &Path) -> EngineRe
                 path: name.into_owned(),
             });
         }
-        if rel_path.file_name().and_then(|value| value.to_str()) == Some("sqlite3") {
+        let expected_sqlite = crate::drivers::platform_bin_name("sqlite3");
+        let entry_file_name = rel_path.file_name().and_then(|value| value.to_str());
+        if entry_file_name == Some(expected_sqlite.as_str()) || entry_file_name == Some("sqlite3") {
             if uncompressed_size > MAX_SQLITE_BINARY_BYTES {
                 return Err(EngineError::ArchiveTooLarge {
                     spec: "sqlite3".into(),
@@ -1135,7 +1137,7 @@ fn extract_sqlite_zip_safe(archive_path: &Path, dest_bin_dir: &Path) -> EngineRe
         context: "extract sqlite3".into(),
         detail: "official SQLite archive does not contain sqlite3".into(),
     })?;
-    let out_path = dest_bin_dir.join("sqlite3");
+    let out_path = dest_bin_dir.join(crate::drivers::platform_bin_name("sqlite3"));
     fs::write(&out_path, &sqlite3)
         .map_err(|e| EngineError::io(format!("write {}", out_path.display()), e))?;
     #[cfg(unix)]

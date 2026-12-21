@@ -52,8 +52,9 @@ impl MysqlDriver {
             | EngineKind::Mongodb
             | EngineKind::Clickhouse => "mysqld",
         };
-        if bin_dir.join(primary).exists() {
-            return Ok(bin_dir.join(primary));
+        let primary_path = crate::drivers::resolve_cached_binary(bin_dir, primary);
+        if primary_path.exists() {
+            return Ok(primary_path);
         }
         require_cached_binary(bin_dir, "mysqld", &spec)
     }
@@ -66,7 +67,7 @@ impl MysqlDriver {
             &["mysql", "mariadb"]
         };
         for name in names {
-            let candidate = bin_dir.join(name);
+            let candidate = crate::drivers::resolve_cached_binary(bin_dir, name);
             if candidate.is_file() {
                 return Ok(candidate);
             }

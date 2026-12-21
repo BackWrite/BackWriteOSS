@@ -12,7 +12,9 @@
   };
   var style = document.createElement('style');
   style.textContent = '.bw-resize-handle{display:none!important;pointer-events:none!important}' +
-    'html.bw-native-controls .window-controls{display:none!important}';
+    'html.bw-native-controls .window-controls{display:none!important}' +
+    '[data-window-drag]{user-select:none;-webkit-user-select:none}' +
+    '[data-window-drag] input,[data-window-drag] textarea{user-select:text;-webkit-user-select:text}';
   (document.head || document.documentElement).appendChild(style);
 
   var EDGE = 6;
@@ -42,8 +44,8 @@
     var drag = t.closest('[data-window-drag]');
     if (!drag || excluded(t)) return;
     if (!isControl(t)) {
-      e.preventDefault();
       if (e.detail === 2) {
+        e.preventDefault();
         window.bwDesktopControl('maximize');
       } else {
         window.bwDesktopControl('drag');

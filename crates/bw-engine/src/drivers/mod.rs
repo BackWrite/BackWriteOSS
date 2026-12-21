@@ -410,6 +410,30 @@ pub async fn mongodb_fsync(port: u16, lock: bool, timeout_ms: u64) -> EngineResu
     daemons::mongodb_fsync(port, lock, timeout_ms).await
 }
 
+/// Returns the host-platform executable filename (`<base>.exe` on Windows, `<base>` on Unix).
+pub(crate) fn platform_bin_name(base: &str) -> String {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if !suffix.is_empty() && !base.ends_with(suffix) {
+        format!("{base}{suffix}")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Resolves a binary inside `bin_dir`, checking the host executable suffix first
+/// (`<name>.exe` on Windows) and falling back to the bare name.
+pub(crate) fn resolve_cached_binary(bin_dir: &Path, name: &str) -> PathBuf {
+    let host = bin_dir.join(platform_bin_name(name));
+    if host.exists() {
+        return host;
+    }
+    let bare = bin_dir.join(name);
+    if bare.exists() {
+        return bare;
+    }
+    host
+}
+
 /// Resolves an exact binary strictly inside the cached `bin_dir`.
 /// Never falls back to `$PATH` or OS system packages.
 pub(crate) fn require_cached_binary(
@@ -417,7 +441,7 @@ pub(crate) fn require_cached_binary(
     name: &str,
     spec: &str,
 ) -> EngineResult<PathBuf> {
-    let path = bin_dir.join(name);
+    let path = resolve_cached_binary(bin_dir, name);
     if !path.exists() {
         return Err(EngineError::MissingBinary {
             spec: spec.to_string(),

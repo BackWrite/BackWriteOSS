@@ -203,8 +203,9 @@ impl EngineDriver for EmbeddedDriver {
                     })?;
                 }
                 EngineKind::Duckdb => {
-                    let binary = if bin_dir.join("duckdb").is_file() {
-                        bin_dir.join("duckdb")
+                    let candidate = crate::drivers::resolve_cached_binary(bin_dir, "duckdb");
+                    let binary = if candidate.is_file() {
+                        candidate
                     } else {
                         cached_duckdb(paths, cfg)?
                     };

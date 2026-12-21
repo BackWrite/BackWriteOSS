@@ -747,11 +747,20 @@ fn normalize_upstream_layout(stage: &Path, release: &EngineRelease) -> EngineRes
         return Ok(());
     }
 
-    let expected = release.engine.version_binary();
-    let source = find_file_named(stage, expected, 0).ok_or_else(|| EngineError::MissingBinary {
-        spec: release.spec(),
-        path: stage.join("bin").join(expected),
-    })?;
+    let expected = crate::drivers::platform_bin_name(release.engine.version_binary());
+    let bare_expected = release.engine.version_binary();
+    let source = find_file_named(stage, &expected, 0)
+        .or_else(|| {
+            if expected != bare_expected {
+                find_file_named(stage, bare_expected, 0)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| EngineError::MissingBinary {
+            spec: release.spec(),
+            path: stage.join("bin").join(&expected),
+        })?;
     let parent = source
         .parent()
         .map(Path::to_path_buf)
@@ -766,7 +775,11 @@ fn normalize_upstream_layout(stage: &Path, release: &EngineRelease) -> EngineRes
     } else {
         let bin_dir = stage.join("bin");
         fs::create_dir_all(&bin_dir).map_err(|e| EngineError::io("create bin dir", e))?;
-        let target = bin_dir.join(expected);
+        let target_name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&expected);
+        let target = bin_dir.join(target_name);
         if source != target {
             if target.exists() {
                 fs::remove_file(&target).map_err(|e| EngineError::io("replace binary", e))?;
@@ -792,8 +805,9 @@ const MARIADB_LIBCRYPT_COMPAT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/libcrypt_compat.so"));
 
 fn prepare_mariadb_runtime(stage: &Path, bin_dir: &Path) -> EngineResult<()> {
-    let installer = bin_dir.join("mariadb-install-db");
-    let script = stage.join("scripts").join("mariadb-install-db");
+    let installer_name = crate::drivers::platform_bin_name("mariadb-install-db");
+    let installer = bin_dir.join(&installer_name);
+    let script = stage.join("scripts").join(&installer_name);
     if !installer.exists() && script.exists() {
         #[cfg(unix)]
         {
@@ -806,6 +820,11 @@ fn prepare_mariadb_runtime(stage: &Path, bin_dir: &Path) -> EngineResult<()> {
                 .map_err(|e| EngineError::io(format!("copy {}", installer.display()), e))?;
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
     let lib_dir = stage.join("lib");
     fs::create_dir_all(&lib_dir).map_err(|e| EngineError::io("create lib dir", e))?;
     let target = lib_dir.join("libcrypt.so.1");

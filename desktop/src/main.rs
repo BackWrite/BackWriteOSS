@@ -234,6 +234,31 @@ fn resize_direction(code: &str) -> Option<ResizeDirection> {
     })
 }
 
+#[cfg(windows)]
+fn start_native_drag(window: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const HTCAPTION: usize = 2;
+    extern "system" {
+        fn ReleaseCapture() -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    let hwnd = window.hwnd();
+    // SAFETY: `hwnd` is the live top-level Win32 window owned by `tao`.
+    // Releasing WebView2 child capture and posting WM_NCLBUTTONDOWN(HTCAPTION)
+    // asynchronously lets the IPC callback return so Windows DWM enters native
+    // window drag + Aero Snap immediately.
+    unsafe {
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn start_native_drag(window: &Window) {
+    let _ = window.drag_window();
+}
+
 fn handle_window_action(window: &Window, action: &str) -> bool {
     match action {
         "close" => return true,
@@ -248,7 +273,7 @@ fn handle_window_action(window: &Window, action: &str) -> bool {
             window.set_fullscreen(next);
         }
         "drag" => {
-            let _ = window.drag_window();
+            start_native_drag(window);
         }
         other => {
             if let Some(dir) = other.strip_prefix("resize:").and_then(resize_direction) {
