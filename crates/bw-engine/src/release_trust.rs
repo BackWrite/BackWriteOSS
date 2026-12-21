@@ -391,20 +391,22 @@ mod release_resource_tests {
     }
 
     fn fixture_manifest_and_sig() -> (Vec<u8>, Vec<u8>, bw_trust::KeySet) {
+        let platform = PlatformTarget::current().unwrap().slug();
+        let filename = format!("postgres-19.0-{platform}.tar.zst");
         let manifest_bytes = serde_json::to_vec(&serde_json::json!({
             "schema_version": 1,
             "artifacts": [{
                 "engine": "postgres",
                 "channel": "19",
                 "full_version": "19.0",
-                "platform": "linux-x64",
-                "filename": "postgres-19.0-linux-x64.tar.zst",
+                "platform": platform,
+                "filename": filename,
                 "sha256": "00".repeat(32),
                 "size": 1,
                 "upstream_url": "https://example.invalid/postgres",
                 "sbom_sha256": "11".repeat(32),
-                "url": "http://127.0.0.1:1/postgres-19.0-linux-x64.tar.zst",
-                "sbom_url": "http://127.0.0.1:1/postgres-19.0-linux-x64.tar.zst.cdx.json",
+                "url": format!("http://127.0.0.1:1/postgres-19.0-{platform}.tar.zst"),
+                "sbom_url": format!("http://127.0.0.1:1/postgres-19.0-{platform}.tar.zst.cdx.json"),
                 "binary_relpath": "bin/postgres"
             }]
         }))
@@ -529,7 +531,11 @@ mod release_resource_tests {
         let artifact = live_artifact_with_keys(&mirror, release, &keys)
             .await
             .expect("verified live artifact");
-        assert_eq!(artifact.filename, "postgres-19.0-linux-x64.tar.zst");
+        let expected_filename = format!(
+            "postgres-19.0-{}.tar.zst",
+            PlatformTarget::current().unwrap().slug()
+        );
+        assert_eq!(artifact.filename, expected_filename);
         let expected_sbom = "11".repeat(32);
         assert_eq!(
             artifact.sbom_sha256.as_deref(),

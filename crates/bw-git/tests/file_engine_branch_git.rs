@@ -229,9 +229,20 @@ async fn sqlite_branch_create_diff_and_git_merge_on_real_files(
     Ok(())
 }
 
+fn has_python_duckdb() -> bool {
+    std::process::Command::new("python3")
+        .args(["-c", "import duckdb"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 #[tokio::test]
 async fn duckdb_branch_and_snapshot_work_on_a_real_database_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if !has_python_duckdb() {
+        eprintln!("skipping DuckDB real-file branch test: python3 duckdb module not installed");
+        return Ok(());
+    }
     let tmp = tempfile::tempdir()?;
     let main_db = seed_duckdb(tmp.path(), "olap");
     assert_eq!(duck(&main_db, "SELECT count(*) FROM plans", true), "[(1,)]");

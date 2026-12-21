@@ -187,7 +187,13 @@ jobs:
           $ver = $tag.TrimStart("v")
           if (-not $ver -or $ver -eq "main") { $ver = "0.1.0" }
           $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue)?.Source
-          if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
           & $makensis "/DPRODUCT_VERSION=$ver" "packaging\windows\backwrite-studio-setup.nsi"
           if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }
           ls -lh dist/Backwrite-Studio-Setup-windows-x86_64.exe
