@@ -30,6 +30,9 @@ use tracing::info;
 
 const RECEIPT_FILE: &str = ".backwrite-installed.json";
 pub(crate) const MAX_BUNDLE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB cap covers large upstream engines
+#[cfg(windows)]
+const VERSION_PROBE_TIMEOUT_SECS: u64 = 30;
+#[cfg(not(windows))]
 const VERSION_PROBE_TIMEOUT_SECS: u64 = 10;
 
 /// Durable installation receipt stored inside `~/.backwrite/engines/<engine>/<version>/`.
@@ -683,33 +686,72 @@ pub(crate) async fn verify_unpacked_binary(
         });
     }
 
-    let mut probe = Command::new(&bin_path);
-    probe.arg("--version").kill_on_drop(true);
-    crate::drivers::apply_runtime_env(&mut probe, bin_dir);
-    let out = tokio::time::timeout(Duration::from_secs(VERSION_PROBE_TIMEOUT_SECS), async {
-        // A concurrent fork can briefly inherit an unpacker's writable fd.
-        // Retry only ETXTBSY; preserve every other execution/version failure.
-        for attempt in 0..=20 {
-            let result = probe.output().await;
-            #[cfg(unix)]
-            if attempt < 20
-                && matches!(&result, Err(error) if error.raw_os_error() == Some(libc::ETXTBSY))
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
+    let max_probe_tries: usize = if cfg!(windows) { 2 } else { 1 };
+    let mut last_timeout = false;
+    let mut out_opt = None;
+
+    for probe_try in 0..max_probe_tries {
+        let mut probe = Command::new(&bin_path);
+        probe
+            .arg("--version")
+            .current_dir(bin_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        crate::drivers::apply_runtime_env(&mut probe, bin_dir);
+
+        let result = tokio::time::timeout(Duration::from_secs(VERSION_PROBE_TIMEOUT_SECS), async {
+            // A concurrent fork can briefly inherit an unpacker's writable fd.
+            // Retry only ETXTBSY; preserve every other execution/version failure.
+            for attempt in 0..=20 {
+                let result = probe.output().await;
+                #[cfg(unix)]
+                if attempt < 20
+                    && matches!(&result, Err(error) if error.raw_os_error() == Some(libc::ETXTBSY))
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                #[cfg(not(unix))]
+                let _ = attempt;
+                return result;
             }
-            #[cfg(not(unix))]
-            let _ = attempt;
-            return result;
+            unreachable!("bounded probe loop always returns")
+        })
+        .await;
+
+        match result {
+            Ok(Ok(output)) => {
+                out_opt = Some(output);
+                break;
+            }
+            Ok(Err(e)) => {
+                return Err(EngineError::io(
+                    format!("execute {}", bin_path.display()),
+                    e,
+                ));
+            }
+            Err(_) => {
+                last_timeout = true;
+                if probe_try + 1 < max_probe_tries {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
         }
-        unreachable!("bounded probe loop always returns")
-    })
-    .await
-    .map_err(|_| EngineError::ProcessFailure {
-        context: format!("{} --version", bin_path.display()),
-        detail: format!("timed out after {VERSION_PROBE_TIMEOUT_SECS}s"),
-    })?
-    .map_err(|e| EngineError::io(format!("execute {}", bin_path.display()), e))?;
+    }
+
+    let Some(out) = out_opt else {
+        let detail = if last_timeout {
+            format!("timed out after {VERSION_PROBE_TIMEOUT_SECS}s")
+        } else {
+            "version probe produced no output".to_string()
+        };
+        return Err(EngineError::ProcessFailure {
+            context: format!("{} --version", bin_path.display()),
+            detail,
+        });
+    };
 
     let combined = format!(
         "{} {}",

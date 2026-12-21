@@ -17,26 +17,58 @@ use std::path::{Path, PathBuf};
 
 /// Adds bundled engine library directories to `LD_LIBRARY_PATH` for a child command.
 pub(crate) fn apply_runtime_env(command: &mut tokio::process::Command, bin_dir: &Path) {
-    let Some(root) = bin_dir.parent() else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for rel in ["lib", "lib/private"] {
-        let candidate = root.join(rel);
-        if candidate.is_dir() {
-            paths.push(candidate);
+    #[cfg(windows)]
+    {
+        // Prevent console window flash and ensure bundled DLLs in bin/ and lib/
+        // resolve immediately ahead of system PATH.
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut dll_dirs: Vec<PathBuf> = vec![bin_dir.to_path_buf()];
+        if let Some(root) = bin_dir.parent() {
+            for rel in ["lib", "lib/private"] {
+                let candidate = root.join(rel);
+                if candidate.is_dir() {
+                    dll_dirs.push(candidate);
+                }
+            }
         }
-    }
-    if paths.is_empty() {
+        if let Some(existing) = std::env::var_os("PATH") {
+            dll_dirs.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(&dll_dirs) {
+            command.env("PATH", joined);
+        }
         return;
     }
-    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
-        if !existing.is_empty() {
-            paths.push(PathBuf::from(existing));
+
+    #[cfg(not(windows))]
+    {
+        let Some(root) = bin_dir.parent() else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for rel in ["lib", "lib/private"] {
+            let candidate = root.join(rel);
+            if candidate.is_dir() {
+                paths.push(candidate);
+            }
         }
+        if paths.is_empty() {
+            return;
+        }
+        let env_key = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        if let Some(existing) = std::env::var_os(env_key) {
+            if !existing.is_empty() {
+                paths.extend(std::env::split_paths(&existing));
+            }
+        }
+        let joined =
+            std::env::join_paths(paths).unwrap_or_else(|_| root.join("lib").into_os_string());
+        command.env(env_key, joined);
     }
-    let joined = std::env::join_paths(paths).unwrap_or_else(|_| root.join("lib").into_os_string());
-    command.env("LD_LIBRARY_PATH", joined);
 }
 
 /// Explicit capability matrix declared by each database engine driver.
