@@ -60,7 +60,7 @@ Section "Backwrite Studio & CLI" SecMain
   nsExec::ExecToLog 'taskkill /F /IM "bw.exe"'
 
   SetOutPath "$INSTDIR"
-  File "/oname=Backwrite Studio.exe" "..\..\win-stage\Backwrite Studio.exe"
+  File "/oname=Backwrite Studio.exe" "..\..\win-stage\Backwrite-Studio.exe"
   File "..\..\win-stage\bw.exe"
   File "..\..\LICENSE"
   File "..\..\desktop\assets\backwrite.ico"

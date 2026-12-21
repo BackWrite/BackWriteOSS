@@ -483,15 +483,16 @@ mod release_resource_tests {
             PlatformTarget::current().unwrap(),
         )
         .unwrap();
+        let platform = PlatformTarget::current().unwrap().slug();
         assert_eq!(artifact.engine, "postgres");
         assert_eq!(artifact.full_version, "19.0");
         assert_eq!(
             archive_url(&MirrorConfig::default(), &artifact).unwrap(),
-            "http://127.0.0.1:1/postgres-19.0-linux-x64.tar.zst"
+            format!("http://127.0.0.1:1/postgres-19.0-{platform}.tar.zst")
         );
         assert_eq!(
             sbom_url(&MirrorConfig::default(), &artifact).unwrap(),
-            "http://127.0.0.1:1/postgres-19.0-linux-x64.tar.zst.cdx.json"
+            format!("http://127.0.0.1:1/postgres-19.0-{platform}.tar.zst.cdx.json")
         );
         assert_eq!(artifact.binary_relpath.as_deref(), Some("bin/postgres"));
     }
