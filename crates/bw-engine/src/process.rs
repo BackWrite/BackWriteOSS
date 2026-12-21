@@ -206,40 +206,34 @@ fn incarnation(pid: u32) -> EngineResult<Option<(String, u64)>> {
     if pid <= 1 {
         return Err(failure("refusing reserved PID"));
     }
-    let mut mib = [
-        libc::CTL_KERN,
-        libc::KERN_PROC,
-        libc::KERN_PROC_PID,
-        pid as i32,
-    ];
-    let mut info: libc::kinfo_proc = unsafe { std::mem::zeroed() };
-    let mut size = std::mem::size_of::<libc::kinfo_proc>();
-    // SAFETY: `mib` has 4 valid sysctl selectors and `info` is a properly sized `kinfo_proc` buffer.
+    // SAFETY: `proc_bsdinfo` is a plain C struct; zero-initialization is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a valid buffer of `size` bytes for `PROC_PIDTBSDINFO`.
     let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            (&mut info as *mut libc::kinfo_proc).cast(),
-            &mut size,
-            std::ptr::null_mut(),
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
             0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
         )
     };
-    if rc != 0 || size == 0 {
+    if rc <= 0 {
         return Ok(None);
     }
     // SZOMB (5) means zombie process — treat as exited.
-    if info.kp_proc.p_stat == 5 {
+    if info.pbi_status == 5 {
         return Ok(None);
     }
-    let start_sec = u64::try_from(info.kp_proc.p_un.__p_starttime.tv_sec).unwrap_or(0);
-    let start_usec = u64::try_from(info.kp_proc.p_un.__p_starttime.tv_usec).unwrap_or(0);
-    let start_ticks = start_sec
+    let start_ticks = info
+        .pbi_start_tvsec
         .saturating_mul(1_000_000)
-        .saturating_add(start_usec)
+        .saturating_add(info.pbi_start_tvusec)
         .max(1);
 
     let mut boot_mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    // SAFETY: `timeval` is a plain C struct; zero-initialization is valid.
     let mut boottime: libc::timeval = unsafe { std::mem::zeroed() };
     let mut boot_size = std::mem::size_of::<libc::timeval>();
     // SAFETY: `boot_mib` requests KERN_BOOTTIME into a valid `timeval` struct.
@@ -605,9 +599,7 @@ pub(crate) async fn terminate(
                 "requested PID differs from daemon ownership; no signal sent",
             ));
         }
-        // SAFETY: We pin a Win32 process HANDLE, verify its exact FILETIME creation
-        // timestamp while holding the handle (preventing PID-reuse races), terminate,
-        // wait for exit, and always close the handle.
+        // SAFETY: Pin Win32 process HANDLE, verify FILETIME creation ticks, terminate, wait, and close handle.
         unsafe {
             let handle = OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,

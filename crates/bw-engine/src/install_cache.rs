@@ -51,9 +51,8 @@ fn lock(target: &Path) -> EngineResult<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(sibling(target, ".install.lock")?)
         .map_err(|error| EngineError::io("open engine cache publication lock", error))?;
-    // SAFETY: this valid descriptor stays open in the returned guard; flock releases on close/crash.
-    // Brief bounded retry absorbs transient EWOULDBLOCK when a sibling thread forks before exec.
     for attempt in 0..5 {
+        // SAFETY: this valid descriptor stays open in the returned guard; flock releases on close/crash.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(file);
         }
