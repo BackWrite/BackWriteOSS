@@ -36,6 +36,10 @@ pub enum GatewayRole {
     ReadOnlyAnalyst,
     /// Branch developer / AI coding agent: read/write on CoW branches; prod denied.
     BranchDev,
+    /// Migration proposer: read + DDL dry-run on CoW branches with human approval for destructive DDL.
+    MigrationProposer,
+    /// Incident/ops responder: masked read + EXPLAIN diagnostics on branches/staging; zero writes.
+    OpsResponder,
     /// Human administrator: full schema/plaintext access subject to audit.
     Admin,
 }
@@ -44,9 +48,15 @@ impl GatewayRole {
     /// Parses a CLI or HTTP header role slug cleanly.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "read_only_analyst" | "readonly" | "analyst" => Some(Self::ReadOnlyAnalyst),
-            "branch_dev" | "dev" | "agent" => Some(Self::BranchDev),
-            "admin" => Some(Self::Admin),
+            "read_only_analyst" | "readonly" | "analyst" | "read-only" => {
+                Some(Self::ReadOnlyAnalyst)
+            }
+            "branch_dev" | "dev" | "agent" | "branch-dev" => Some(Self::BranchDev),
+            "migration_proposer" | "migration-proposer" | "migrator" => {
+                Some(Self::MigrationProposer)
+            }
+            "ops_responder" | "ops-responder" | "oncall" | "ops" => Some(Self::OpsResponder),
+            "admin" | "human_admin" => Some(Self::Admin),
             _ => None,
         }
     }
@@ -56,6 +66,8 @@ impl GatewayRole {
         match self {
             Self::ReadOnlyAnalyst => "read_only_analyst",
             Self::BranchDev => "branch_dev",
+            Self::MigrationProposer => "migration_proposer",
+            Self::OpsResponder => "ops_responder",
             Self::Admin => "admin",
         }
     }
@@ -492,6 +504,17 @@ pub fn render_postgres_session_context_sql(
     statement_timeout_ms: u64,
     lock_timeout_ms: u64,
 ) -> Vec<String> {
+    render_postgres_session_context_sql_full(session, statement_timeout_ms, lock_timeout_ms, 0)
+}
+
+/// Renders PostgreSQL `SET LOCAL` session context including `idle_in_transaction_session_timeout`
+/// when `idle_in_transaction_timeout_ms > 0`.
+pub fn render_postgres_session_context_sql_full(
+    session: &SessionContext,
+    statement_timeout_ms: u64,
+    lock_timeout_ms: u64,
+    idle_in_transaction_timeout_ms: u64,
+) -> Vec<String> {
     let mut stmts = vec![
         format!(
             "SET LOCAL app.agent_id = '{}'",
@@ -504,6 +527,11 @@ pub fn render_postgres_session_context_sql(
         format!("SET LOCAL statement_timeout = '{statement_timeout_ms}ms'"),
         format!("SET LOCAL lock_timeout = '{lock_timeout_ms}ms'"),
     ];
+    if idle_in_transaction_timeout_ms > 0 {
+        stmts.push(format!(
+            "SET LOCAL idle_in_transaction_session_timeout = '{idle_in_transaction_timeout_ms}ms'"
+        ));
+    }
     if let Some(ref tenant) = session.tenant_id {
         stmts.push(format!(
             "SET LOCAL app.tenant_id = '{}'",
@@ -520,6 +548,272 @@ fn escape_pg_literal(val: &str) -> String {
         .collect()
 }
 
+/// PostgreSQL backend transaction state (mirrors wire `ReadyForQuery` status byte `'I'`/`'T'`/`'E'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostgresTxState {
+    /// Idle (not in a transaction block, `'I'`).
+    Idle,
+    /// Inside an active transaction block (`'T'`).
+    InTransaction,
+    /// Inside a failed transaction block (`'E'`; only `ROLLBACK` is valid).
+    FailedTransaction,
+}
+
+/// Strictly validates a verified tenant ID against a safe identifier charset
+/// (`[A-Za-z0-9._:@/-]`, 1..=128 chars) so SQL injection is impossible even before quoting.
+pub fn validate_tenant_id_charset(tenant_id: &str) -> GatewayResult<()> {
+    if tenant_id.is_empty() || tenant_id.len() > 128 {
+        return Err(GatewayError::AuthFailed(
+            "tenant_id must be 1..=128 characters".into(),
+        ));
+    }
+    if !tenant_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/'))
+    {
+        return Err(GatewayError::AuthFailed(format!(
+            "tenant_id contains prohibited characters: '{tenant_id}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Renders transaction-local `SELECT set_config(..., true)` statements for PostgreSQL RLS
+/// and timeouts. Safe inside existing `BEGIN ... COMMIT` blocks AND extended queries.
+pub fn render_postgres_set_config_rls(
+    session: &SessionContext,
+    statement_timeout_ms: u64,
+    lock_timeout_ms: u64,
+) -> GatewayResult<Vec<String>> {
+    let mut stmts = vec![
+        format!(
+            "SELECT set_config('app.agent_id', '{}', true)",
+            escape_pg_literal(&session.agent_id)
+        ),
+        format!(
+            "SELECT set_config('app.agent_role', '{}', true)",
+            escape_pg_literal(session.role.as_str())
+        ),
+        format!("SELECT set_config('statement_timeout', '{statement_timeout_ms}ms', true)"),
+        format!("SELECT set_config('lock_timeout', '{lock_timeout_ms}ms', true)"),
+    ];
+    if let Some(ref tenant) = session.tenant_id {
+        validate_tenant_id_charset(tenant)?;
+        stmts.push(format!(
+            "SELECT set_config('app.tenant_id', '{}', true)",
+            escape_pg_literal(tenant)
+        ));
+    }
+    Ok(stmts)
+}
+
+/// Transaction-aware PostgreSQL RLS wrapper:
+/// - Validates `tenant_id` charset strictly before emitting `set_config(..., true)`.
+/// - When `tx_state == InTransaction` or `sql` is already a transaction-control statement
+///   (`BEGIN`/`START TRANSACTION`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`), **never** emits nested
+///   `BEGIN`/`COMMIT` (preventing broken `psql`/Prisma/Drizzle multi-statement transactions).
+/// - When `tx_state == Idle` on a standalone statement, wraps in `BEGIN; SELECT set_config(...); <sql>; COMMIT`.
+pub fn wrap_postgres_transaction_rls_with_state(
+    session: &SessionContext,
+    sql: &str,
+    tx_state: PostgresTxState,
+    statement_timeout_ms: u64,
+    lock_timeout_ms: u64,
+) -> GatewayResult<String> {
+    let trimmed = sql.trim().trim_end_matches(';');
+    let upper = trimmed.to_ascii_uppercase();
+    let is_tx_control = upper.starts_with("BEGIN")
+        || upper.starts_with("START TRANSACTION")
+        || upper.starts_with("COMMIT")
+        || upper.starts_with("END")
+        || upper.starts_with("ROLLBACK")
+        || upper.starts_with("SAVEPOINT")
+        || upper.starts_with("RELEASE SAVEPOINT");
+
+    if tx_state == PostgresTxState::FailedTransaction {
+        return Ok(trimmed.to_string());
+    }
+
+    let cfg_stmts =
+        render_postgres_set_config_rls(session, statement_timeout_ms, lock_timeout_ms)?;
+
+    if tx_state == PostgresTxState::InTransaction {
+        if is_tx_control {
+            return Ok(trimmed.to_string());
+        }
+        return Ok(format!("{}; {trimmed}", cfg_stmts.join("; ")));
+    }
+
+    // Idle state
+    if is_tx_control {
+        if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
+            return Ok(format!("{trimmed}; {}", cfg_stmts.join("; ")));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    Ok(format!("BEGIN; {}; {trimmed}; COMMIT", cfg_stmts.join("; ")))
+}
+
+/// Convenience wrapper for standalone idle-state PostgreSQL statements.
+pub fn wrap_postgres_transaction_rls(
+    session: &SessionContext,
+    sql: &str,
+    statement_timeout_ms: u64,
+    lock_timeout_ms: u64,
+) -> String {
+    wrap_postgres_transaction_rls_with_state(
+        session,
+        sql,
+        PostgresTxState::Idle,
+        statement_timeout_ms,
+        lock_timeout_ms,
+    )
+    .unwrap_or_else(|_| sql.to_string())
+}
+
+/// Enforces tenant isolation on SQL statements (blocking `SET app.tenant_id` tampering,
+/// cross-tenant `INSERT` values, and cross-tenant `WHERE`/CTE/subquery predicates).
+pub fn validate_sql_tenant_isolation(sql: &str, verified_tenant_id: &str) -> GatewayResult<()> {
+    use sqlparser::ast::{BinaryOperator, Expr, SetExpr, Statement, Value};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    let upper = sql.to_ascii_uppercase();
+    if upper.contains("APP.TENANT_ID") || upper.contains("SET_CONFIG") {
+        return Err(GatewayError::PolicyDenied {
+            layer: "tenant_rls",
+            reason: "tenant isolation violation: agents cannot mutate app.tenant_id".into(),
+        });
+    }
+
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap_or_default();
+    fn check_expr(expr: &Expr, verified: &str) -> GatewayResult<()> {
+        match expr {
+            Expr::BinaryOp { left, op, right } => {
+                if matches!(op, BinaryOperator::Eq) {
+                    if let (Expr::Identifier(id), Expr::Value(v))
+                    | (Expr::Value(v), Expr::Identifier(id)) = (left.as_ref(), right.as_ref())
+                    {
+                        if id.value.eq_ignore_ascii_case("tenant_id") {
+                            if let Value::SingleQuotedString(lit) = &v.value {
+                                if lit != verified {
+                                    return Err(GatewayError::PolicyDenied {
+                                        layer: "tenant_rls",
+                                        reason: format!(
+                                            "cross-tenant predicate denied: tenant_id='{lit}' does not match verified claim '{verified}'"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if let (Expr::CompoundIdentifier(ids), Expr::Value(v))
+                    | (Expr::Value(v), Expr::CompoundIdentifier(ids)) =
+                        (left.as_ref(), right.as_ref())
+                    {
+                        if ids
+                            .last()
+                            .is_some_and(|i| i.value.eq_ignore_ascii_case("tenant_id"))
+                        {
+                            if let Value::SingleQuotedString(lit) = &v.value {
+                                if lit != verified {
+                                    return Err(GatewayError::PolicyDenied {
+                                        layer: "tenant_rls",
+                                        reason: format!(
+                                            "cross-tenant predicate denied: tenant_id='{lit}' does not match verified claim '{verified}'"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                check_expr(left, verified)?;
+                check_expr(right, verified)?;
+            }
+            Expr::Nested(inner) => check_expr(inner, verified)?,
+            Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => check_query(q, verified)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_query(query: &sqlparser::ast::Query, verified: &str) -> GatewayResult<()> {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                check_query(&cte.query, verified)?;
+            }
+        }
+        match query.body.as_ref() {
+            SetExpr::Select(sel) => {
+                if let Some(w) = &sel.selection {
+                    check_expr(w, verified)?;
+                }
+            }
+            SetExpr::Query(q) => check_query(q, verified)?,
+            SetExpr::SetOperation { left, right, .. } => {
+                if let SetExpr::Select(s) = left.as_ref() {
+                    if let Some(w) = &s.selection {
+                        check_expr(w, verified)?;
+                    }
+                }
+                if let SetExpr::Select(s) = right.as_ref() {
+                    if let Some(w) = &s.selection {
+                        check_expr(w, verified)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    for stmt in &stmts {
+        match stmt {
+            Statement::Query(q) => check_query(q, verified_tenant_id)?,
+            Statement::Insert(ins) => {
+                if let Some(col_idx) = ins
+                    .columns
+                    .iter()
+                    .position(|c| c.to_string().trim_matches('"').eq_ignore_ascii_case("tenant_id"))
+                {
+                    if let Some(src) = &ins.source {
+                        if let SetExpr::Values(vals) = src.body.as_ref() {
+                            for row in &vals.rows {
+                                if let Some(Expr::Value(v)) = row.get(col_idx) {
+                                    if let Value::SingleQuotedString(lit) = &v.value {
+                                        if lit != verified_tenant_id {
+                                            return Err(GatewayError::PolicyDenied {
+                                                layer: "tenant_rls",
+                                                reason: format!(
+                                                    "cross-tenant INSERT denied: tenant_id='{lit}' does not match verified claim '{verified_tenant_id}'"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::Update(upd) => {
+                if let Some(sel) = &upd.selection {
+                    check_expr(sel, verified_tenant_id)?;
+                }
+            }
+            Statement::Delete(del) => {
+                if let Some(sel) = &del.selection {
+                    check_expr(sel, verified_tenant_id)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Loads a `rustls::ServerConfig` (TLS 1.3 + TLS 1.2) from PEM certificate chain and
 /// private key files for wire proxy TLS termination.
 ///
@@ -528,6 +822,19 @@ fn escape_pg_literal(val: &str) -> String {
 pub fn load_tls_server_config(
     cert_path: &Path,
     key_path: &Path,
+) -> GatewayResult<Arc<rustls::ServerConfig>> {
+    load_tls_server_config_with_mtls(cert_path, key_path, None)
+}
+
+/// Loads a `rustls::ServerConfig` with optional mutual TLS (mTLS) client certificate
+/// verification via `rustls::server::WebPkiClientVerifier` when `mtls_ca_cert_path` is provided.
+///
+/// # Errors
+/// Returns [`GatewayError::Tls`] or [`GatewayError::Io`] if certificate, key, or CA files are invalid.
+pub fn load_tls_server_config_with_mtls(
+    cert_path: &Path,
+    key_path: &Path,
+    mtls_ca_cert_path: Option<&Path>,
 ) -> GatewayResult<Arc<rustls::ServerConfig>> {
     let cert_file = File::open(cert_path)
         .map_err(|e| GatewayError::io(format!("open TLS cert {}", cert_path.display()), e))?;
@@ -551,12 +858,360 @@ pub fn load_tls_server_config(
             GatewayError::Tls(format!("no private key found in {}", key_path.display()))
         })?;
 
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| GatewayError::Tls(format!("configure TLS server certificate: {e}")))?;
+    let config = if let Some(ca_path) = mtls_ca_cert_path {
+        let ca_file = File::open(ca_path)
+            .map_err(|e| GatewayError::io(format!("open mTLS CA {}", ca_path.display()), e))?;
+        let mut ca_reader = BufReader::new(ca_file);
+        let mut roots = rustls::RootCertStore::empty();
+        let mut loaded = 0usize;
+        for cert in rustls_pemfile::certs(&mut ca_reader) {
+            let cert = cert.map_err(|e| GatewayError::Tls(format!("parse mTLS CA cert: {e}")))?;
+            roots
+                .add(cert)
+                .map_err(|e| GatewayError::Tls(format!("add mTLS CA cert: {e}")))?;
+            loaded += 1;
+        }
+        if loaded == 0 {
+            return Err(GatewayError::Tls(format!(
+                "no CA certificates found in {}",
+                ca_path.display()
+            )));
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|e| GatewayError::Tls(format!("build mTLS client verifier: {e}")))?;
+        rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| GatewayError::Tls(format!("configure mTLS server certificate: {e}")))?
+    } else {
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| GatewayError::Tls(format!("configure TLS server certificate: {e}")))?
+    };
 
     Ok(Arc::new(config))
+}
+
+/// Loads a `rustls::ClientConfig` for verified `Backwrite -> Upstream` TLS 1.3 connections.
+/// Uses `ca_cert_path` when supplied (for self-signed/internal VPC CAs), or system WebPKI roots.
+///
+/// # Errors
+/// Returns [`GatewayError::Tls`] or [`GatewayError::Io`] if CA certificates cannot be loaded.
+pub fn load_tls_client_config(
+    ca_cert_path: Option<&Path>,
+) -> GatewayResult<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(ca_path) = ca_cert_path {
+        let ca_file = File::open(ca_path).map_err(|e| {
+            GatewayError::io(format!("open upstream TLS CA {}", ca_path.display()), e)
+        })?;
+        let mut ca_reader = BufReader::new(ca_file);
+        let mut loaded = 0usize;
+        for cert in rustls_pemfile::certs(&mut ca_reader) {
+            let cert =
+                cert.map_err(|e| GatewayError::Tls(format!("parse upstream TLS CA cert: {e}")))?;
+            roots
+                .add(cert)
+                .map_err(|e| GatewayError::Tls(format!("add upstream TLS CA cert: {e}")))?;
+            loaded += 1;
+        }
+        if loaded == 0 {
+            return Err(GatewayError::Tls(format!(
+                "no CA certificates found in {}",
+                ca_path.display()
+            )));
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+
+    let config = load_tls_client_config_full(ca_cert_path, None, None, false)?;
+    Ok(config)
+}
+
+/// Loads a `rustls::ClientConfig` for verified `Backwrite -> Upstream` TLS connections with:
+/// - TLS 1.3 only by default (`allow_tls_1_2 = true` opts into TLS 1.2 for legacy RDS/MariaDB)
+/// - Custom per-target CA bundle (`ca_cert_path`) merged with WebPKI roots
+/// - Optional upstream mTLS client certificate (`client_cert_path` + `client_key_path`)
+///
+/// # Errors
+/// Returns [`GatewayError::Tls`] or [`GatewayError::Io`] if certificates or keys are invalid.
+pub fn load_tls_client_config_full(
+    ca_cert_path: Option<&Path>,
+    client_cert_path: Option<&Path>,
+    client_key_path: Option<&Path>,
+    allow_tls_1_2: bool,
+) -> GatewayResult<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    // Always include WebPKI roots; merge custom enterprise/RDS/Cloud SQL CA bundle when provided.
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(ca_path) = ca_cert_path {
+        let ca_file = File::open(ca_path).map_err(|e| {
+            GatewayError::io(format!("open upstream TLS CA {}", ca_path.display()), e)
+        })?;
+        let mut ca_reader = BufReader::new(ca_file);
+        let mut loaded = 0usize;
+        for cert in rustls_pemfile::certs(&mut ca_reader) {
+            let cert =
+                cert.map_err(|e| GatewayError::Tls(format!("parse upstream TLS CA cert: {e}")))?;
+            roots
+                .add(cert)
+                .map_err(|e| GatewayError::Tls(format!("add upstream TLS CA cert: {e}")))?;
+            loaded += 1;
+        }
+        if loaded == 0 {
+            return Err(GatewayError::Tls(format!(
+                "no CA certificates found in {}",
+                ca_path.display()
+            )));
+        }
+    }
+
+    let versions: &[&'static rustls::SupportedProtocolVersion] = if allow_tls_1_2 {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    } else {
+        &[&rustls::version::TLS13]
+    };
+
+    let builder =
+        rustls::ClientConfig::builder_with_protocol_versions(versions).with_root_certificates(roots);
+
+    let config = match (client_cert_path, client_key_path) {
+        (Some(cert_p), Some(key_p)) => {
+            let certs = load_pem_certs(cert_p, "upstream client cert")?;
+            let key = load_pem_private_key(key_p, "upstream client key")?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| GatewayError::Tls(format!("configure upstream mTLS client cert: {e}")))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(GatewayError::Tls(
+                "upstream mTLS requires both upstream_client_cert_path and upstream_client_key_path"
+                    .to_string(),
+            ));
+        }
+    };
+    Ok(Arc::new(config))
+}
+
+fn load_pem_certs(path: &Path, label: &str) -> GatewayResult<Vec<CertificateDer<'static>>> {
+    let file = File::open(path)
+        .map_err(|e| GatewayError::io(format!("open {label} {}", path.display()), e))?;
+    let mut reader = BufReader::new(file);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| GatewayError::Tls(format!("parse {label}: {e}")))?;
+    if certs.is_empty() {
+        return Err(GatewayError::Tls(format!(
+            "no certificates found in {}",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+fn load_pem_private_key(path: &Path, label: &str) -> GatewayResult<PrivateKeyDer<'static>> {
+    let file = File::open(path)
+        .map_err(|e| GatewayError::io(format!("open {label} {}", path.display()), e))?;
+    let mut reader = BufReader::new(file);
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(|e| GatewayError::Tls(format!("parse {label}: {e}")))?
+        .ok_or_else(|| GatewayError::Tls(format!("no private key found in {}", path.display())))
+}
+
+/// Zero-downtime hot-reloadable `rustls::server::ResolvesServerCert` backed by an atomic swap lock.
+#[derive(Debug)]
+pub struct ReloadableServerCertResolver {
+    current: RwLock<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl ReloadableServerCertResolver {
+    /// Creates a new resolver initialized from PEM cert/key files on disk.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::Tls`] or [`GatewayError::Io`] if cert/key cannot be loaded.
+    pub fn from_pem_files(cert_path: &Path, key_path: &Path) -> GatewayResult<Arc<Self>> {
+        let certified = Self::build_certified_key(cert_path, key_path)?;
+        Ok(Arc::new(Self {
+            current: RwLock::new(Arc::new(certified)),
+        }))
+    }
+
+    /// Atomically reloads the active server certificate and private key without dropping live pools.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::Tls`] or [`GatewayError::Io`]; on error, the previous cert remains active.
+    pub fn reload_from_pem(&self, cert_path: &Path, key_path: &Path) -> GatewayResult<()> {
+        let next = Arc::new(Self::build_certified_key(cert_path, key_path)?);
+        let mut guard = self
+            .current
+            .write()
+            .map_err(|_| GatewayError::Tls("cert resolver lock poisoned".into()))?;
+        *guard = next;
+        Ok(())
+    }
+
+    fn build_certified_key(
+        cert_path: &Path,
+        key_path: &Path,
+    ) -> GatewayResult<rustls::sign::CertifiedKey> {
+        let certs = load_pem_certs(cert_path, "TLS server cert")?;
+        let key = load_pem_private_key(key_path, "TLS server key")?;
+        #[allow(deprecated)]
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| GatewayError::Tls(format!("load server signing key: {e}")))?;
+        Ok(rustls::sign::CertifiedKey::new(certs, signing_key))
+    }
+}
+
+impl rustls::server::ResolvesServerCert for ReloadableServerCertResolver {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.current.read().ok().map(|g| Arc::clone(&g))
+    }
+}
+
+/// Time-bound break-glass (JIT) elevation record requiring an explicit reason and ticket ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BreakGlassGrant {
+    pub agent_id: String,
+    pub elevated_role: GatewayRole,
+    pub reason: String,
+    pub ticket_id: String,
+    pub granted_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub token: IssuedProxyToken,
+}
+
+impl BreakGlassGrant {
+    /// Returns `true` if this break-glass grant has not yet expired.
+    pub fn is_active(&self) -> bool {
+        Utc::now() < self.expires_at
+    }
+}
+
+impl TokenAuthority {
+    /// Issues a time-bound break-glass (JIT) elevation token for `Admin` or `OpsResponder`,
+    /// requiring a non-empty `reason` and `ticket_id`, capping TTL to `<= 3600s`, and writing
+    /// the elevation event directly into the tamper-evident `gateway_audit` ledger.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::InvalidConfig`] if `reason`/`ticket_id` is empty or TTL exceeds 1 hour.
+    pub fn issue_break_glass_grant(
+        &self,
+        agent_id: &str,
+        elevated_role: GatewayRole,
+        reason: &str,
+        ticket_id: &str,
+        ttl_sec: u64,
+        audit: &crate::audit::AuditLogger,
+    ) -> GatewayResult<BreakGlassGrant> {
+        if reason.trim().is_empty() || ticket_id.trim().is_empty() {
+            return Err(GatewayError::InvalidConfig(
+                "break-glass elevation requires both a non-empty reason and ticket_id".into(),
+            ));
+        }
+        if ttl_sec == 0 || ttl_sec > 3600 {
+            return Err(GatewayError::InvalidConfig(
+                "break-glass TTL must be between 1 and 3600 seconds".into(),
+            ));
+        }
+        let issued = self.issue_proxy_token(agent_id, elevated_role, None, None, ttl_sec)?;
+        let now = Utc::now();
+        let audit_sql = format!(
+            "BREAK_GLASS_GRANT role={} ticket={} reason={} ttl_sec={}",
+            elevated_role.as_str(),
+            ticket_id.trim(),
+            reason.trim(),
+            ttl_sec
+        );
+        let _ = audit.record_query(&crate::audit::AuditQueryInput {
+            trace_id: &format!("bg-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            agent_id,
+            role: elevated_role,
+            branch_id: "break-glass",
+            engine: bw_engine::catalog::EngineKind::Postgres,
+            raw_sql: &audit_sql,
+            tables_touched: &[],
+            columns_masked: &[],
+            rows_returned: 0,
+            outcome: crate::policy::EnforcementOutcome::Allow,
+            latency_us: 0,
+        })?;
+        Ok(BreakGlassGrant {
+            agent_id: agent_id.to_string(),
+            elevated_role,
+            reason: reason.trim().to_string(),
+            ticket_id: ticket_id.trim().to_string(),
+            granted_at: now,
+            expires_at: issued.expires_at,
+            token: issued,
+        })
+    }
+}
+
+/// Lock-minimized certificate revocation store keyed by full lowercase 64-hex SHA-256 fingerprint.
+#[derive(Debug, Clone, Default)]
+pub struct RevokedCertStore {
+    fingerprints: Arc<RwLock<HashSet<String>>>,
+}
+
+impl RevokedCertStore {
+    /// Creates an empty [`RevokedCertStore`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Immediately revokes a client certificate by full SHA-256 hex fingerprint.
+    pub fn revoke_fingerprint(&self, sha256_hex: &str) {
+        if let Ok(mut g) = self.fingerprints.write() {
+            g.insert(sha256_hex.trim().to_ascii_lowercase());
+        }
+    }
+
+    /// Atomically replaces the entire revoked fingerprint set (for daemon / CRL hot-sync).
+    pub fn replace_all<I, S>(&self, fingerprints: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let next: HashSet<String> = fingerprints
+            .into_iter()
+            .map(|s| s.as_ref().trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Ok(mut g) = self.fingerprints.write() {
+            *g = next;
+        }
+    }
+
+    /// Returns `true` if the full SHA-256 fingerprint is revoked.
+    pub fn is_revoked(&self, sha256_hex: &str) -> bool {
+        self.fingerprints
+            .read()
+            .map(|g| g.contains(&sha256_hex.trim().to_ascii_lowercase()))
+            .unwrap_or(true) // fail-closed on lock poison
+    }
+
+    /// Returns the count of currently revoked certificate fingerprints.
+    pub fn len(&self) -> usize {
+        self.fingerprints.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Returns `true` if no fingerprints are revoked.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[cfg(test)]

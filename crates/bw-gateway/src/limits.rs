@@ -266,6 +266,7 @@ mod tests {
             max_bytes_per_minute: 1024,
             circuit_breaker_denies: 2,
             circuit_breaker_cooldown_sec: 60,
+            ..LimitsConfig::default()
         };
         let limiter = RateLimiter::new(cfg);
 

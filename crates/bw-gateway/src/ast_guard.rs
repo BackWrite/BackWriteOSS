@@ -343,27 +343,12 @@ fn tokenize_sql(sql: &str) -> GatewayResult<Vec<Token>> {
     Ok(tokens)
 }
 
-/// Dangerous OS, filesystem, host-file, and privilege-escalation patterns blocked fail-closed.
-const DANGEROUS_FUNCTIONS: &[&str] = &[
-    "pg_read_file",
-    "pg_read_binary_file",
-    "pg_ls_dir",
-    "pg_stat_file",
-    "pg_execute_server_program",
-    "lo_import",
-    "lo_export",
-    "dblink",
-    "dblink_exec",
-    "dblink_connect",
-    "load_file",
-    "read_csv",
-    "read_csv_auto",
-    "read_parquet",
-    "read_json",
-    "read_json_auto",
-    "copy_from_program",
-    "file",
-];
+/// Checks whether `fn_name` maps to a blocked [`crate::control::UniversalOp`] via the
+/// compile-time `phf` `O(1)` Universal Command Map.
+fn is_blocked_sql_function(fn_name: &str) -> bool {
+    crate::control::maps::lookup_sql_function_op(fn_name)
+        .is_some_and(crate::control::UniversalOp::is_blocked_for_non_admin)
+}
 
 /// Splits a SQL script into individual non-empty statements for per-statement
 /// parse, policy, rewrite, and execution.
@@ -660,9 +645,27 @@ pub fn parse_and_guard_sql(
         ));
     }
 
-    // ── Dangerous OS / Filesystem / Privilege Escalation Blocking ────────────
+    // ── Dangerous OS / Filesystem / Privilege Escalation & Evasion Blocking ──
     if block_dangerous_functions {
+        let anon = SessionContext {
+            agent_id: String::new(),
+            role: crate::auth::GatewayRole::BranchDev,
+            tenant_id: None,
+            branch_scope: None,
+            token_id: None,
+            expires_at: None,
+        };
+        if let Some(hit) = crate::control::run_sql_catchers(trimmed, &anon, 0)
+            .into_iter()
+            .find(|h| !h.rule_id.starts_with("catcher.tautology."))
+        {
+            return Err(GatewayError::SqlGuardrailRejected(format!(
+                "[{}] {}",
+                hit.rule_id, hit.detail
+            )));
+        }
         check_dangerous_constructs(&tokens, &words_upper, dialect)?;
+        validate_sqlparser_ast(trimmed, dialect)?;
     }
 
     // Classify leading statement (handling `WITH ... SELECT` CTEs cleanly).
@@ -724,9 +727,22 @@ pub fn parse_and_guard_sql(
     let (db_action, table_action, data_plane, is_write, non_concurrent_index) =
         classify_actions(kind, &words_upper);
 
-    let tables = extract_table_names(&tokens, kind);
+    let mut tables = extract_table_names(&tokens, kind);
     let has_select_star = detect_select_star(&tokens, kind);
-    let columns = extract_referenced_columns(&tokens, kind, has_select_star);
+    let mut columns = extract_referenced_columns(&tokens, kind, has_select_star);
+    // Augment tables & columns with full `sqlparser` AST walk across ALL clauses
+    // (WHERE, ORDER BY, GROUP BY, HAVING, JOIN ON, RETURNING, CREATE VIEW, aliases, quoted idents).
+    let (ast_tables, ast_columns) = extract_ast_tables_and_columns(trimmed, dialect);
+    for t in ast_tables {
+        if !tables.contains(&t) {
+            tables.push(t);
+        }
+    }
+    for c in ast_columns {
+        if !columns.contains(&c) {
+            columns.push(c);
+        }
+    }
     let is_introspection = detect_introspection(&words_upper, kind);
     let (has_where, has_tautological_where) = analyze_where_clause(&tokens);
     let existing_limit = extract_limit(&tokens);
@@ -762,7 +778,7 @@ fn check_dangerous_constructs(
                 .get(idx + 1)
                 .is_some_and(|t| matches!(t.kind, TokenKind::Symbol('(')));
             let lc = w.to_ascii_lowercase();
-            if next_is_paren && DANGEROUS_FUNCTIONS.contains(&lc.as_str()) {
+            if next_is_paren && is_blocked_sql_function(&lc) {
                 return Err(GatewayError::SqlGuardrailRejected(format!(
                     "dangerous host/filesystem function '{lc}()' is blocked"
                 )));
@@ -801,6 +817,7 @@ fn check_dangerous_constructs(
     }
 
     // 5. Block privilege escalation (`CREATE ROLE`, `ALTER ROLE`, `DROP ROLE`, `SET ROLE`, `GRANT`, `ALTER SYSTEM`)
+    //    and `SET search_path` schema-hijack attempts.
     if let (Some(first), Some(second)) = (words_upper.first(), words_upper.get(1)) {
         if (matches!(first.as_str(), "CREATE" | "ALTER" | "DROP" | "SET")
             && matches!(second.as_str(), "ROLE" | "USER" | "SYSTEM"))
@@ -810,6 +827,15 @@ fn check_dangerous_constructs(
             return Err(GatewayError::SqlGuardrailRejected(format!(
                 "privilege escalation statement '{first} {second}' is blocked"
             )));
+        }
+        if first == "SET"
+            && (second == "SEARCH_PATH"
+                || (matches!(second.as_str(), "LOCAL" | "SESSION")
+                    && words_upper.get(2).map(String::as_str) == Some("SEARCH_PATH")))
+        {
+            return Err(GatewayError::SqlGuardrailRejected(
+                "SET search_path is blocked (prevents implicit schema ACL bypass)".to_string(),
+            ));
         }
     }
 
@@ -1496,28 +1522,296 @@ pub fn rewrite_sql(
     })
 }
 
-/// Inspects an `EXPLAIN` output text (PostgreSQL or MySQL/SQLite) and rejects queries
+/// Inspects an `EXPLAIN` output text (PostgreSQL, MySQL, or SQLite) and rejects queries
 /// whose estimated `Seq Scan` row count exceeds `max_seq_scan_rows`.
 ///
 /// # Errors
 /// Returns [`GatewayError::SqlGuardrailRejected`] when an oversized sequential scan is found.
 pub fn check_explain_seq_scan(explain_output: &str, max_seq_scan_rows: u64) -> GatewayResult<()> {
+    check_explain_plan(explain_output, max_seq_scan_rows, 0.0)
+}
+
+/// Inspects an `EXPLAIN` plan output for sequential scans above `max_seq_scan_rows`,
+/// estimated planner total cost above `max_total_cost` (when `> 0.0`), and unindexed
+/// Cartesian joins (`Nested Loop` without join filter/index condition).
+///
+/// # Errors
+/// Returns [`GatewayError::SqlGuardrailRejected`] when any blast-radius threshold is exceeded.
+pub fn check_explain_plan(
+    explain_output: &str,
+    max_seq_scan_rows: u64,
+    max_total_cost: f64,
+) -> GatewayResult<()> {
     static PG_SEQ_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    if let Some(re) =
-        PG_SEQ_RE.get_or_init(|| Regex::new(r"(?i)Seq Scan on\s+([^\s]+).*?rows=(\d+)").ok())
-    {
-        for cap in re.captures_iter(explain_output) {
-            let table = cap.get(1).map(|m| m.as_str()).unwrap_or("unknown");
-            if let Some(rows) = cap.get(2).and_then(|m| m.as_str().parse::<u64>().ok()) {
-                if rows > max_seq_scan_rows {
-                    return Err(GatewayError::SqlGuardrailRejected(format!(
-                        "EXPLAIN pre-flight blocked full Seq Scan on '{table}' (estimated {rows} rows > cap {max_seq_scan_rows})"
-                    )));
+    if max_seq_scan_rows > 0 {
+        if let Some(re) =
+            PG_SEQ_RE.get_or_init(|| Regex::new(r"(?i)Seq Scan on\s+([^\s]+).*?rows=(\d+)").ok())
+        {
+            for cap in re.captures_iter(explain_output) {
+                let table = cap.get(1).map(|m| m.as_str()).unwrap_or("unknown");
+                if let Some(rows) = cap.get(2).and_then(|m| m.as_str().parse::<u64>().ok()) {
+                    if rows > max_seq_scan_rows {
+                        return Err(GatewayError::SqlGuardrailRejected(format!(
+                            "EXPLAIN pre-flight blocked full Seq Scan on '{table}' (estimated {rows} rows > cap {max_seq_scan_rows})"
+                        )));
+                    }
                 }
             }
         }
     }
+
+    static PG_COST_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if max_total_cost > 0.0 {
+        if let Some(re) =
+            PG_COST_RE.get_or_init(|| Regex::new(r"cost=\d+(?:\.\d+)?\.\.(\d+(?:\.\d+)?)").ok())
+        {
+            for cap in re.captures_iter(explain_output) {
+                if let Some(total) = cap.get(1).and_then(|m| m.as_str().parse::<f64>().ok()) {
+                    if total > max_total_cost {
+                        return Err(GatewayError::SqlGuardrailRejected(format!(
+                            "EXPLAIN pre-flight blocked high-cost query (estimated cost {total:.1} > cap {max_total_cost:.1})"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // Detect PostgreSQL Cartesian product (`Nested Loop` with large row fanout and no Join Filter / Index Cond).
+    let lower = explain_output.to_ascii_lowercase();
+    if lower.contains("nested loop")
+        && !lower.contains("join filter:")
+        && !lower.contains("index cond:")
+        && !lower.contains("hash cond:")
+        && !lower.contains("merge cond:")
+        && max_seq_scan_rows > 0
+    {
+        static NL_ROWS_RE: OnceLock<Option<Regex>> = OnceLock::new();
+        if let Some(re) = NL_ROWS_RE.get_or_init(|| Regex::new(r"(?i)Nested Loop.*?rows=(\d+)").ok())
+        {
+            for cap in re.captures_iter(explain_output) {
+                if let Some(rows) = cap.get(1).and_then(|m| m.as_str().parse::<u64>().ok()) {
+                    if rows > max_seq_scan_rows {
+                        return Err(GatewayError::SqlGuardrailRejected(format!(
+                            "EXPLAIN pre-flight blocked unindexed Cartesian Nested Loop join (estimated {rows} rows > cap {max_seq_scan_rows})"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Validates SQL with `apache/datafusion-sqlparser-rs` (`sqlparser`) to catch nested
+/// CTE write-smuggling, subquery function escapes, `COPY ... PROGRAM`, and privilege DDL
+/// across all supported dialects.
+fn validate_sqlparser_ast(sql: &str, dialect: SqlDialect) -> GatewayResult<()> {
+    use core::ops::ControlFlow;
+    use sqlparser::ast::{
+        CopyTarget, Expr, Function, ObjectType, Statement as AstStmt, Visit, Visitor,
+    };
+    use sqlparser::dialect::{
+        ClickHouseDialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
+        SQLiteDialect,
+    };
+    use sqlparser::parser::Parser;
+
+    let parsed = match dialect {
+        SqlDialect::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
+        SqlDialect::Mysql | SqlDialect::Mariadb => Parser::parse_sql(&MySqlDialect {}, sql),
+        SqlDialect::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
+        SqlDialect::Duckdb => Parser::parse_sql(&DuckDbDialect {}, sql),
+        SqlDialect::Clickhouse => Parser::parse_sql(&ClickHouseDialect {}, sql),
+    }
+    .or_else(|_| Parser::parse_sql(&GenericDialect {}, sql));
+
+    let Ok(stmts) = parsed else {
+        // Dialect-specific statements (e.g., triggers/PRAGMA) remain guarded by the strict token sieve.
+        return Ok(());
+    };
+    if stmts.len() > 1 {
+        return Err(GatewayError::SqlGuardrailRejected(
+            "multi-statement SQL payloads are forbidden (AST smuggling protection)".to_string(),
+        ));
+    }
+    let Some(stmt) = stmts.first() else {
+        return Ok(());
+    };
+
+    match stmt {
+        AstStmt::Grant { .. }
+        | AstStmt::Revoke { .. }
+        | AstStmt::CreateRole { .. }
+        | AstStmt::AlterRole { .. } => {
+            return Err(GatewayError::SqlGuardrailRejected(
+                "privilege escalation DDL (GRANT/REVOKE/ROLE) is blocked by AST sieve".to_string(),
+            ));
+        }
+        AstStmt::Drop {
+            object_type: ObjectType::Role | ObjectType::User,
+            ..
+        } => {
+            return Err(GatewayError::SqlGuardrailRejected(
+                "DROP ROLE/USER is blocked by AST sieve".to_string(),
+            ));
+        }
+        AstStmt::Copy {
+            target: CopyTarget::Program { .. },
+            ..
+        } => {
+            return Err(GatewayError::SqlGuardrailRejected(
+                "COPY ... PROGRAM shell execution is blocked by AST sieve".to_string(),
+            ));
+        }
+        _ => {}
+    }
+
+    struct AstDangerVisitor {
+        blocked_fn: Option<String>,
+    }
+    impl Visitor for AstDangerVisitor {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if let Expr::Function(Function { name, .. }) = expr {
+                let lc = name
+                    .0
+                    .last()
+                    .map(|p| p.to_string().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let clean = lc.trim_matches('"').trim_matches('`');
+                if is_blocked_sql_function(clean) {
+                    self.blocked_fn = Some(clean.to_string());
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut visitor = AstDangerVisitor { blocked_fn: None };
+    let _ = stmt.visit(&mut visitor);
+    if let Some(fn_name) = visitor.blocked_fn {
+        return Err(GatewayError::SqlGuardrailRejected(format!(
+            "dangerous host/filesystem function '{fn_name}()' is blocked by AST sieve"
+        )));
+    }
+    Ok(())
+}
+
+/// Walks the full `sqlparser` AST across ALL clauses (`SELECT`, `WHERE`, `ORDER BY`,
+/// `GROUP BY`, `HAVING`, `JOIN ON`, `RETURNING`, `CREATE VIEW`, CTEs, subqueries) to
+/// extract normalized lowercase canonical table names and column references with table
+/// alias resolution (`FROM "Auth"."Users" u WHERE u."SSN" = 'x'` -> `auth.users`, `auth.users.ssn`).
+fn extract_ast_tables_and_columns(sql: &str, dialect: SqlDialect) -> (Vec<String>, Vec<String>) {
+    use core::ops::ControlFlow;
+    use sqlparser::ast::{Expr, ObjectName, TableFactor, Visit, Visitor};
+    use sqlparser::dialect::{
+        ClickHouseDialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
+        SQLiteDialect,
+    };
+    use sqlparser::parser::Parser;
+
+    let parsed = match dialect {
+        SqlDialect::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
+        SqlDialect::Mysql | SqlDialect::Mariadb => Parser::parse_sql(&MySqlDialect {}, sql),
+        SqlDialect::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
+        SqlDialect::Duckdb => Parser::parse_sql(&DuckDbDialect {}, sql),
+        SqlDialect::Clickhouse => Parser::parse_sql(&ClickHouseDialect {}, sql),
+    }
+    .or_else(|_| Parser::parse_sql(&GenericDialect {}, sql));
+
+    let Ok(stmts) = parsed else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(stmt) = stmts.first() else {
+        return (Vec::new(), Vec::new());
+    };
+
+    struct RefCollector {
+        tables: Vec<String>,
+        aliases: HashMap<String, String>,
+        raw_cols: Vec<(Option<String>, String)>,
+    }
+
+    impl Visitor for RefCollector {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+            if let TableFactor::Table { name, alias, .. } = factor {
+                let norm = crate::acl::normalize_ident(&name.to_string());
+                if !norm.is_empty() && !self.tables.contains(&norm) {
+                    self.tables.push(norm.clone());
+                }
+                if let Some(a) = alias {
+                    let alias_norm = crate::acl::normalize_ident(&a.name.value);
+                    if !alias_norm.is_empty() {
+                        self.aliases.insert(alias_norm, norm);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+            let norm = crate::acl::normalize_ident(&relation.to_string());
+            if !norm.is_empty() && !self.tables.contains(&norm) {
+                self.tables.push(norm);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            match expr {
+                Expr::Identifier(ident) => {
+                    let c = crate::acl::normalize_ident(&ident.value);
+                    if !c.is_empty() {
+                        self.raw_cols.push((None, c));
+                    }
+                }
+                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                    let col = crate::acl::normalize_ident(&parts[parts.len() - 1].value);
+                    let qual = parts[..parts.len() - 1]
+                        .iter()
+                        .map(|p| crate::acl::normalize_ident(&p.value))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if !col.is_empty() {
+                        self.raw_cols.push((Some(qual), col));
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut collector = RefCollector {
+        tables: Vec::new(),
+        aliases: HashMap::new(),
+        raw_cols: Vec::new(),
+    };
+    let _ = stmt.visit(&mut collector);
+
+    let mut cols = Vec::new();
+    for (qual_opt, col) in collector.raw_cols {
+        if let Some(qual) = qual_opt {
+            let resolved_tbl = collector
+                .aliases
+                .get(&qual)
+                .cloned()
+                .unwrap_or(qual);
+            let full = format!("{resolved_tbl}.{col}");
+            if !cols.contains(&full) {
+                cols.push(full);
+            }
+        }
+        if !cols.contains(&col) {
+            cols.push(col);
+        }
+    }
+    (collector.tables, cols)
 }
 
 fn build_rls_predicate(scope: RowScope, session: &SessionContext) -> GatewayResult<Option<String>> {

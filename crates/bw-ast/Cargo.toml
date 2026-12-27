@@ -7,6 +7,7 @@ description = "Fast SQL and MongoDB statement guardrails for Backwrite wire rout
 
 [dependencies]
 serde = { workspace = true }
+sqlparser = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

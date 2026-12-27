@@ -9,10 +9,8 @@
 //! - Scrubs PII leaks from `ErrorResponse` (`'E'`) and `NoticeResponse` (`'N'`)
 //! - Enforces oversized-packet limits, client read timeouts, and graceful socket drain
 
-use crate::ast_guard::{
-    check_explain_seq_scan, extract_param_bindings, ParamBinding, StatementKind,
-};
-use crate::auth::{render_postgres_session_context_sql, SessionContext};
+use crate::ast_guard::{extract_param_bindings, ParamBinding, StatementKind};
+use crate::auth::SessionContext;
 use crate::crypto::{scrub_error_message, ColumnPolicy, PiiTransformer};
 use crate::error::{GatewayError, GatewayResult};
 use crate::policy::PolicyEvaluator;
@@ -169,10 +167,42 @@ async fn handle_pg_connection(
                     .await
                     .map_err(|e| GatewayError::io("write SSL accept", e))?;
                 let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
-                let mut tls_client = acceptor
-                    .accept(client)
-                    .await
-                    .map_err(|e| GatewayError::Tls(format!("pg TLS handshake failed: {e}")))?;
+                let guard = crate::wire::upstream::TlsAcceptGuard::from_config(
+                    &pipeline.config.gateway,
+                );
+                let mut tls_client = guard.accept(&acceptor, client).await?;
+                let mut session = session;
+                let peer = crate::wire::upstream::extract_mtls_peer_details(
+                    tls_client.get_ref().1.peer_certificates(),
+                );
+                if let Some(ref peer_info) = peer {
+                    crate::wire::upstream::verify_mtls_peer_policy(
+                        peer_info,
+                        &pipeline.revoked_certs,
+                        pipeline.config.gateway.mtls_enabled,
+                    )?;
+                    session.agent_id = peer_info.agent_id.clone();
+                } else if pipeline.config.gateway.mtls_enabled {
+                    return Err(GatewayError::Tls(
+                        "mTLS client certificate required for PostgreSQL session".into(),
+                    ));
+                }
+                let posture = crate::wire::upstream::extract_tls_posture(
+                    tls_client.get_ref().1,
+                    peer.as_ref(),
+                    pipeline.config.gateway.upstream_tls_enabled,
+                );
+                tracing::info!(
+                    agent_id = %session.agent_id,
+                    branch_id = %route.branch_id,
+                    tls_version = %posture.tls_version,
+                    cipher_suite = %posture.cipher_suite,
+                    sni = ?posture.sni,
+                    cert_san = ?posture.cert_san,
+                    cert_sha256_full = ?posture.cert_sha256_full,
+                    upstream_tls_verified = posture.upstream_tls_verified,
+                    "postgres TLS/mTLS session posture verified"
+                );
                 let startup =
                     read_pg_startup_packet(&mut tls_client, max_pkt, read_timeout).await?;
                 return proxy_pg_session(tls_client, startup, pipeline, route, session).await;
@@ -181,9 +211,27 @@ async fn handle_pg_connection(
                 .write_all(b"N")
                 .await
                 .map_err(|e| GatewayError::io("write SSL decline", e))?;
+            if pipeline.config.gateway.require_tls || pipeline.config.gateway.mtls_enabled {
+                return Err(GatewayError::Tls(
+                    "TLS/mTLS is required on this PostgreSQL listener; plaintext fallback denied"
+                        .into(),
+                ));
+            }
             let startup = read_pg_startup_packet(&mut client, max_pkt, read_timeout).await?;
             return proxy_pg_session(client, startup, pipeline, route, session).await;
         }
+    }
+
+    // Prevent STARTTLS stripping: hard-reject plaintext StartupMessage before auth when TLS/mTLS required.
+    if pipeline.config.gateway.require_tls || pipeline.config.gateway.mtls_enabled {
+        let err_pkt = build_pg_error_response(
+            "28000",
+            "TLS/mTLS is required on this listener; plaintext StartupMessage rejected before auth",
+        );
+        let _ = client.write_all(&err_pkt).await;
+        return Err(GatewayError::Tls(
+            "plaintext PostgreSQL StartupMessage rejected (require_tls/mtls_enabled)".into(),
+        ));
     }
 
     proxy_pg_session(client, first_pkt, pipeline, route, session).await
@@ -217,9 +265,9 @@ where
         }
     };
 
-    let mut upstream = TcpStream::connect(route.upstream_addr)
-        .await
-        .map_err(|e| GatewayError::io("connect upstream postgres", e))?;
+    let mut upstream =
+        crate::wire::upstream::connect_upstream(route.upstream_addr, &pipeline.config.gateway)
+            .await?;
     upstream
         .write_all(&startup_pkt)
         .await
@@ -274,12 +322,13 @@ where
         }
     }
 
-    // Optional live session context injection (`SET app.agent_id / statement_timeout / lock_timeout`).
+    // Optional live session context injection (`SET app.agent_id / statement_timeout / lock_timeout / idle_in_transaction_session_timeout`).
     if pipeline.config.guardrails.inject_session_context {
-        let stmts = render_postgres_session_context_sql(
+        let stmts = crate::auth::render_postgres_session_context_sql_full(
             &session,
             pipeline.config.guardrails.statement_timeout_ms,
             pipeline.config.guardrails.lock_timeout_ms,
+            pipeline.config.guardrails.idle_in_transaction_timeout_ms,
         );
         let ctx_sql = stmts
             .into_iter()
@@ -296,10 +345,31 @@ where
     let mut active_prep: Option<(PreparedQuery, String)> = None;
     let mut stmt_bindings: HashMap<String, (PreparedQuery, Vec<ParamBinding>)> = HashMap::new();
 
+    let mut tracked_conn = pipeline.conn_tracker.register(
+        &session.agent_id,
+        session.token_id.clone(),
+        &route.branch_id,
+        route.engine,
+        None,
+    );
+
     loop {
-        let Some((fe_type, fe_body)) =
-            read_pg_typed_message(&mut client, max_pkt, read_timeout).await?
-        else {
+        let next_msg = tokio::select! {
+            _ = tracked_conn.wait_killed() => {
+                // Immediately terminate upstream TCP socket so any open PG transaction rolls back cleanly.
+                let _ = upstream.shutdown().await;
+                let err_body = build_pg_error_response(
+                    "57P01",
+                    "session terminated immediately by Backwrite kill-switch / revocation",
+                );
+                let _ = write_pg_typed_message(&mut client, b'E', &err_body).await;
+                return Err(GatewayError::AuthFailed(
+                    "session terminated by active kill-switch".into(),
+                ));
+            }
+            res = read_pg_typed_message(&mut client, max_pkt, read_timeout) => res?,
+        };
+        let Some((fe_type, fe_body)) = next_msg else {
             break;
         };
         if fe_type == b'X' {
@@ -323,12 +393,14 @@ where
                     Ok(prep) => {
                         if pipeline.config.guardrails.preflight_explain
                             && prep.parsed.kind == StatementKind::Select
-                            && pipeline.config.guardrails.block_seq_scan_over_rows > 0
+                            && (pipeline.config.guardrails.block_seq_scan_over_rows > 0
+                                || pipeline.config.guardrails.max_explain_cost > 0.0)
                         {
                             if let Err(err) = run_pg_preflight_explain(
                                 &mut upstream,
                                 &prep.rewritten.sql,
                                 pipeline.config.guardrails.block_seq_scan_over_rows,
+                                pipeline.config.guardrails.max_explain_cost,
                                 max_pkt,
                                 read_timeout,
                             )
@@ -373,6 +445,28 @@ where
                     &schema_map,
                 ) {
                     Ok(prep) => {
+                        if pipeline.config.guardrails.preflight_explain
+                            && prep.parsed.kind == StatementKind::Select
+                            && !prep.rewritten.sql.contains('$')
+                            && (pipeline.config.guardrails.block_seq_scan_over_rows > 0
+                                || pipeline.config.guardrails.max_explain_cost > 0.0)
+                        {
+                            if let Err(err) = run_pg_preflight_explain(
+                                &mut upstream,
+                                &prep.rewritten.sql,
+                                pipeline.config.guardrails.block_seq_scan_over_rows,
+                                pipeline.config.guardrails.max_explain_cost,
+                                max_pkt,
+                                read_timeout,
+                            )
+                            .await
+                            {
+                                let err_body = build_pg_error_response("54000", &err.to_string());
+                                write_pg_typed_message(&mut client, b'E', &err_body).await?;
+                                write_pg_typed_message(&mut client, b'Z', b"I").await?;
+                                continue;
+                            }
+                        }
                         let bindings = extract_param_bindings(&query);
                         stmt_bindings.insert(stmt_name.clone(), (prep.clone(), bindings));
                         let mut new_body = Vec::new();
@@ -425,8 +519,8 @@ where
     Ok(())
 }
 
-async fn relay_pg_query_response<S>(
-    upstream: &mut TcpStream,
+async fn relay_pg_query_response<U, S>(
+    upstream: &mut U,
     client: &mut S,
     pipeline: &GatewayPipeline,
     session: &SessionContext,
@@ -435,6 +529,7 @@ async fn relay_pg_query_response<S>(
     raw_sql: &str,
 ) -> GatewayResult<()>
 where
+    U: AsyncRead + AsyncWrite + Unpin,
     S: AsyncWrite + Unpin,
 {
     let max_pkt = pipeline.config.gateway.max_packet_bytes;
@@ -532,9 +627,20 @@ where
                         Some(raw_bytes) => {
                             let raw_str = String::from_utf8_lossy(&raw_bytes);
                             let aad = format!("{tbl_prefix}.{col_name}");
-                            let transformed = pipeline
+                            let mut transformed = pipeline
                                 .crypto
                                 .transform_for_read(&raw_str, pol, col_name, &aad)?;
+                            if session.role != crate::auth::GatewayRole::Admin {
+                                if let Some(s) = transformed {
+                                    let dlp = crate::dlp::redact_content_dlp(&s);
+                                    if !dlp.findings.is_empty() {
+                                        pipeline.audit.metrics().record_dlp_findings(&dlp.findings);
+                                        transformed = Some(dlp.redacted);
+                                    } else {
+                                        transformed = Some(s);
+                                    }
+                                }
+                            }
                             if let Some(ref s) = transformed {
                                 egress_bytes = egress_bytes
                                     .saturating_add(u64::try_from(s.len()).unwrap_or(0));
@@ -544,6 +650,34 @@ where
                     }
                 }
                 row_count = row_count.saturating_add(1);
+                let max_resp_bytes = pipeline.config.limits.max_response_bytes;
+                if max_resp_bytes > 0 && egress_bytes > max_resp_bytes {
+                    let err_body = build_pg_error_response(
+                        "54000",
+                        &format!(
+                            "response payload exceeded per-response cap of {max_resp_bytes} bytes (blocked)"
+                        ),
+                    );
+                    write_pg_typed_message(client, b'E', &err_body).await?;
+                    drain_pg_until_ready(upstream, max_pkt, read_timeout).await?;
+                    write_pg_typed_message(client, b'Z', b"I").await?;
+                    return Err(GatewayError::RateLimited(format!(
+                        "postgres response exceeded {max_resp_bytes} bytes"
+                    )));
+                }
+                let max_stream_ms = pipeline.config.limits.max_query_stream_ms;
+                if max_stream_ms > 0 && prep.started.elapsed().as_millis() as u64 > max_stream_ms {
+                    let err_body = build_pg_error_response(
+                        "57014",
+                        &format!("query response streaming exceeded {max_stream_ms}ms cap"),
+                    );
+                    write_pg_typed_message(client, b'E', &err_body).await?;
+                    drain_pg_until_ready(upstream, max_pkt, read_timeout).await?;
+                    write_pg_typed_message(client, b'Z', b"I").await?;
+                    return Err(GatewayError::RateLimited(format!(
+                        "postgres query stream exceeded {max_stream_ms}ms"
+                    )));
+                }
                 let encoded = encode_pg_data_row(&out_cells);
                 write_pg_typed_message(client, b'D', &encoded).await?;
             }
@@ -559,9 +693,15 @@ where
             }
             // ReadyForQuery ('Z'): finalize egress check & audit log.
             b'Z' => {
-                let _ = pipeline
+                if let Err(err) = pipeline
                     .limits
-                    .record_egress(&session.agent_id, row_count, egress_bytes);
+                    .record_egress(&session.agent_id, row_count, egress_bytes)
+                {
+                    let err_body = build_pg_error_response("54000", &err.to_string());
+                    write_pg_typed_message(client, b'E', &err_body).await?;
+                    write_pg_typed_message(client, b'Z', &be_body).await?;
+                    return Err(err);
+                }
                 pipeline
                     .audit
                     .record_query(&crate::audit::AuditQueryInput {
@@ -588,13 +728,14 @@ where
     Ok(())
 }
 
-async fn relay_until_ready<S>(
-    upstream: &mut TcpStream,
+async fn relay_until_ready<U, S>(
+    upstream: &mut U,
     client: &mut S,
     max_pkt: usize,
     read_timeout: Duration,
 ) -> GatewayResult<()>
 where
+    U: AsyncRead + Unpin,
     S: AsyncWrite + Unpin,
 {
     loop {
@@ -916,8 +1057,8 @@ fn extract_pg_startup_secret(startup_pkt: &[u8]) -> Option<String> {
     None
 }
 
-async fn drain_pg_until_ready(
-    upstream: &mut TcpStream,
+async fn drain_pg_until_ready<U: AsyncRead + Unpin>(
+    upstream: &mut U,
     max_pkt: usize,
     read_timeout: Duration,
 ) -> GatewayResult<()> {
@@ -933,10 +1074,11 @@ async fn drain_pg_until_ready(
     Ok(())
 }
 
-async fn run_pg_preflight_explain(
-    upstream: &mut TcpStream,
+async fn run_pg_preflight_explain<U: AsyncRead + AsyncWrite + Unpin>(
+    upstream: &mut U,
     sql: &str,
     max_seq_scan_rows: u64,
+    max_total_cost: f64,
     max_pkt: usize,
     read_timeout: Duration,
 ) -> GatewayResult<()> {
@@ -959,7 +1101,7 @@ async fn run_pg_preflight_explain(
             break;
         }
     }
-    check_explain_seq_scan(&plan_lines.join("\n"), max_seq_scan_rows)
+    crate::ast_guard::check_explain_plan(&plan_lines.join("\n"), max_seq_scan_rows, max_total_cost)
 }
 
 /// Parses a PostgreSQL v3 `Bind ('B')` packet and encrypts/blind-indexes any text

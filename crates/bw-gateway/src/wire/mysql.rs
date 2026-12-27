@@ -15,7 +15,8 @@ use crate::wire::{elapsed_us, GatewayPipeline, PreparedQuery, ProxyRoute, WirePr
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -81,6 +82,31 @@ pub async fn serve_mysql_listener(
     route: ProxyRoute,
     default_session: SessionContext,
     dialect: SqlDialect,
+    shutdown_rx: watch::Receiver<bool>,
+) -> GatewayResult<()> {
+    serve_mysql_listener_tls(
+        listener,
+        pipeline,
+        route,
+        default_session,
+        dialect,
+        None,
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Accepts and proxies MySQL/MariaDB wire connections with optional TLS 1.3 / mTLS (`CLIENT_SSL`).
+///
+/// # Errors
+/// Returns [`GatewayError::Io`] on fatal accept failure.
+pub async fn serve_mysql_listener_tls(
+    listener: TcpListener,
+    pipeline: GatewayPipeline,
+    route: ProxyRoute,
+    default_session: SessionContext,
+    dialect: SqlDialect,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> GatewayResult<()> {
     let mut connections = tokio::task::JoinSet::new();
@@ -101,8 +127,9 @@ pub async fn serve_mysql_listener(
                 let pipe = pipeline.clone();
                 let rt = route.clone();
                 let sess = default_session.clone();
+                let tls = tls_config.clone();
                 connections.spawn(async move {
-                    let _ = handle_mysql_connection(client, pipe, rt, sess, dialect).await;
+                    let _ = handle_mysql_connection(client, pipe, rt, sess, dialect, tls).await;
                 });
             }
         }
@@ -123,12 +150,15 @@ pub async fn serve_mysql_listener(
     Ok(())
 }
 
+const MYSQL_CLIENT_SSL: u32 = 0x0000_0800;
+
 async fn handle_mysql_connection(
     mut client: TcpStream,
     pipeline: GatewayPipeline,
     route: ProxyRoute,
     session: SessionContext,
-    _dialect: SqlDialect,
+    dialect: SqlDialect,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
 ) -> GatewayResult<()> {
     let _permit = pipeline
         .limits
@@ -136,9 +166,9 @@ async fn handle_mysql_connection(
     let max_pkt = pipeline.config.gateway.max_packet_bytes;
     let timeout = Duration::from_millis(pipeline.config.gateway.client_read_timeout_ms);
 
-    let mut upstream = TcpStream::connect(route.upstream_addr)
-        .await
-        .map_err(|e| GatewayError::io("connect upstream mysql", e))?;
+    let mut upstream =
+        crate::wire::upstream::connect_upstream(route.upstream_addr, &pipeline.config.gateway)
+            .await?;
 
     // 1. Relay server greeting -> client
     let Some((seq, greeting)) = read_mysql_packet(&mut upstream, max_pkt, timeout).await? else {
@@ -146,10 +176,109 @@ async fn handle_mysql_connection(
     };
     write_mysql_packet(&mut client, seq, &greeting).await?;
 
-    // 2. Relay client handshake -> extract optional `bw_tok_...` username -> server -> auth response
-    let Some((c_seq, auth_resp)) = read_mysql_packet(&mut client, max_pkt, timeout).await? else {
+    // 2. Read client response; handle MySQL `SSLRequest` (32-byte packet with `CLIENT_SSL` flag) if TLS is configured.
+    let Some((c_seq, first_resp)) = read_mysql_packet(&mut client, max_pkt, timeout).await? else {
         return Ok(());
     };
+    let is_ssl_request = first_resp.len() == 32
+        && (u32::from_le_bytes([first_resp[0], first_resp[1], first_resp[2], first_resp[3]])
+            & MYSQL_CLIENT_SSL)
+            != 0;
+    if is_ssl_request {
+        let Some(cfg) = tls_config else {
+            let err_pkt = build_mysql_err_packet(
+                2026,
+                "HY000",
+                "MySQL TLS requested but gateway TLS is not configured",
+            );
+            let _ = write_mysql_packet(&mut client, c_seq.wrapping_add(1), &err_pkt).await;
+            return Err(GatewayError::Tls(
+                "MySQL CLIENT_SSL requested without TLS config".into(),
+            ));
+        };
+        let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+        let guard = crate::wire::upstream::TlsAcceptGuard::from_config(&pipeline.config.gateway);
+        let mut tls_client = guard.accept(&acceptor, client).await?;
+        let mut session = session;
+        let peer = crate::wire::upstream::extract_mtls_peer_details(
+            tls_client.get_ref().1.peer_certificates(),
+        );
+        if let Some(ref peer_info) = peer {
+            crate::wire::upstream::verify_mtls_peer_policy(
+                peer_info,
+                &pipeline.revoked_certs,
+                pipeline.config.gateway.mtls_enabled,
+            )?;
+            session.agent_id = peer_info.agent_id.clone();
+        } else if pipeline.config.gateway.mtls_enabled {
+            return Err(GatewayError::Tls(
+                "mTLS client certificate required for MySQL/MariaDB session".into(),
+            ));
+        }
+        let posture = crate::wire::upstream::extract_tls_posture(
+            tls_client.get_ref().1,
+            peer.as_ref(),
+            upstream.is_tls_verified(),
+        );
+        tracing::info!(
+            agent_id = %session.agent_id,
+            branch_id = %route.branch_id,
+            tls_version = %posture.tls_version,
+            cipher_suite = %posture.cipher_suite,
+            sni = ?posture.sni,
+            cert_san = ?posture.cert_san,
+            cert_sha256_full = ?posture.cert_sha256_full,
+            upstream_tls_verified = posture.upstream_tls_verified,
+            "mysql TLS/mTLS session posture verified"
+        );
+        let Some((auth_seq, auth_resp)) =
+            read_mysql_packet(&mut tls_client, max_pkt, timeout).await?
+        else {
+            return Ok(());
+        };
+        return finish_mysql_handshake_and_loop(
+            tls_client, upstream, pipeline, route, session, dialect, auth_seq, auth_resp,
+        )
+        .await;
+    }
+
+    // Prevent STARTTLS stripping: hard-reject plaintext auth handshake when TLS/mTLS is required.
+    if pipeline.config.gateway.require_tls || pipeline.config.gateway.mtls_enabled {
+        let err_pkt = build_mysql_err_packet(
+            3159,
+            "HY000",
+            "Connections using insecure transport are prohibited; CLIENT_SSL is required",
+        );
+        let _ = write_mysql_packet(&mut client, c_seq.wrapping_add(1), &err_pkt).await;
+        return Err(GatewayError::Tls(
+            "plaintext MySQL/MariaDB handshake rejected (require_tls/mtls_enabled)".into(),
+        ));
+    }
+
+    finish_mysql_handshake_and_loop(
+        client, upstream, pipeline, route, session, dialect, c_seq, first_resp,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_mysql_handshake_and_loop<S, U>(
+    mut client: S,
+    mut upstream: U,
+    pipeline: GatewayPipeline,
+    route: ProxyRoute,
+    session: SessionContext,
+    _dialect: SqlDialect,
+    c_seq: u8,
+    auth_resp: Vec<u8>,
+) -> GatewayResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let max_pkt = pipeline.config.gateway.max_packet_bytes;
+    let timeout = Duration::from_millis(pipeline.config.gateway.client_read_timeout_ms);
+
     let mysql_user = extract_mysql_handshake_username(&auth_resp);
     let session = match pipeline.authenticate_wire_secret(
         mysql_user
@@ -192,9 +321,31 @@ async fn handle_mysql_connection(
 
     // 3. Command phase loop (`COM_QUERY`, `COM_STMT_PREPARE`, `COM_STMT_EXECUTE`, etc.)
     let mut prepared_stmts: HashMap<u32, (PreparedQuery, String)> = HashMap::new();
+    let mut tracked_conn = pipeline.conn_tracker.register(
+        &session.agent_id,
+        session.token_id.clone(),
+        &route.branch_id,
+        route.engine,
+        None,
+    );
     loop {
-        let Some((cmd_seq, payload)) = read_mysql_packet(&mut client, max_pkt, timeout).await?
-        else {
+        let next_pkt = tokio::select! {
+            _ = tracked_conn.wait_killed() => {
+                // Immediately shut down upstream MySQL/MariaDB socket so any open transaction rolls back.
+                let _ = upstream.shutdown().await;
+                let err_pkt = build_mysql_err_packet(
+                    1317,
+                    "70100",
+                    "session terminated immediately by Backwrite kill-switch / revocation",
+                );
+                let _ = write_mysql_packet(&mut client, 1, &err_pkt).await;
+                return Err(GatewayError::AuthFailed(
+                    "mysql session terminated by active kill-switch".into(),
+                ));
+            }
+            res = read_mysql_packet(&mut client, max_pkt, timeout) => res?,
+        };
+        let Some((cmd_seq, payload)) = next_pkt else {
             break;
         };
         let Some(&cmd) = payload.first() else {
@@ -315,8 +466,8 @@ async fn handle_mysql_connection(
     Ok(())
 }
 
-async fn run_mysql_preflight_explain(
-    upstream: &mut TcpStream,
+async fn run_mysql_preflight_explain<U: AsyncRead + AsyncWrite + Unpin>(
+    upstream: &mut U,
     sql: &str,
     max_seq_scan_rows: u64,
     max_pkt: usize,
@@ -386,9 +537,9 @@ async fn run_mysql_preflight_explain(
     Ok(())
 }
 
-async fn relay_mysql_response(
-    upstream: &mut TcpStream,
-    client: &mut TcpStream,
+async fn relay_mysql_response<U: AsyncRead + Unpin, S: AsyncWrite + Unpin>(
+    upstream: &mut U,
+    client: &mut S,
     pipeline: &GatewayPipeline,
     session: &SessionContext,
     route: &ProxyRoute,
@@ -490,8 +641,22 @@ async fn relay_mysql_response(
     let mut egress_bytes = 0u64;
     let mut saw_col_eof = false;
     let tbl_prefix = primary_table.unwrap_or("table");
+    let max_resp_bytes = pipeline.config.limits.max_response_bytes;
+    let max_stream_ms = pipeline.config.limits.max_query_stream_ms;
+    let stream_start = Instant::now();
 
     loop {
+        if max_stream_ms > 0 && stream_start.elapsed().as_millis() as u64 > max_stream_ms {
+            let err_pkt = build_mysql_err_packet(
+                3024,
+                "HY000",
+                &format!("query response streaming exceeded {max_stream_ms}ms cap"),
+            );
+            write_mysql_packet(client, out_seq, &err_pkt).await?;
+            return Err(GatewayError::RateLimited(format!(
+                "mysql query stream exceeded {max_stream_ms}ms"
+            )));
+        }
         let Some((_, pkt)) = read_mysql_packet(upstream, max_pkt, timeout).await? else {
             break;
         };
@@ -510,8 +675,14 @@ async fn relay_mysql_response(
             write_mysql_packet(client, out_seq, &clean).await?;
             break;
         }
-        // Text ResultSet row: length-encoded strings per column.
-        let cells = parse_mysql_text_row(&pkt, col_count);
+        // Support both Binary Protocol Resultset Row (0x00 header + null bitmap for COM_STMT_EXECUTE)
+        // and Text Protocol Resultset Row (length-encoded strings per column).
+        let is_binary_row = tag == 0x00 && pkt.len() > (col_count + 9) / 8;
+        let cells = if is_binary_row {
+            parse_mysql_binary_string_row(&pkt, col_count)
+        } else {
+            parse_mysql_text_row(&pkt, col_count)
+        };
         if prep.parsed.is_introspection {
             let col_idx = col_defs.iter().position(|(_, n, _)| {
                 let lc = n.to_ascii_lowercase();
@@ -538,9 +709,20 @@ async fn relay_mysql_response(
                 None => out_cells.push(None),
                 Some(raw_val) => {
                     let aad = format!("{tbl_prefix}.{col_name}");
-                    let transformed = pipeline
+                    let mut transformed = pipeline
                         .crypto
                         .transform_for_read(&raw_val, pol, col_name, &aad)?;
+                    if session.role != crate::auth::GatewayRole::Admin {
+                        if let Some(s) = transformed {
+                            let dlp = crate::dlp::redact_content_dlp(&s);
+                            if !dlp.findings.is_empty() {
+                                pipeline.audit.metrics().record_dlp_findings(&dlp.findings);
+                                transformed = Some(dlp.redacted);
+                            } else {
+                                transformed = Some(s);
+                            }
+                        }
+                    }
                     if let Some(ref s) = transformed {
                         egress_bytes =
                             egress_bytes.saturating_add(u64::try_from(s.len()).unwrap_or(0));
@@ -549,15 +731,37 @@ async fn relay_mysql_response(
                 }
             }
         }
+        if max_resp_bytes > 0 && egress_bytes > max_resp_bytes {
+            let err_pkt = build_mysql_err_packet(
+                1118,
+                "42000",
+                &format!(
+                    "response payload exceeded per-response cap of {max_resp_bytes} bytes (blocked)"
+                ),
+            );
+            write_mysql_packet(client, out_seq, &err_pkt).await?;
+            return Err(GatewayError::RateLimited(format!(
+                "mysql response exceeded {max_resp_bytes} bytes"
+            )));
+        }
         row_count = row_count.saturating_add(1);
-        let encoded_row = encode_mysql_text_row(&out_cells);
+        let encoded_row = if is_binary_row {
+            encode_mysql_binary_string_row(&out_cells)
+        } else {
+            encode_mysql_text_row(&out_cells)
+        };
         write_mysql_packet(client, out_seq, &encoded_row).await?;
         out_seq = out_seq.wrapping_add(1);
     }
 
-    let _ = pipeline
+    if let Err(err) = pipeline
         .limits
-        .record_egress(&session.agent_id, row_count, egress_bytes);
+        .record_egress(&session.agent_id, row_count, egress_bytes)
+    {
+        let err_pkt = build_mysql_err_packet(1226, "42000", &err.to_string());
+        let _ = write_mysql_packet(client, out_seq, &err_pkt).await;
+        return Err(err);
+    }
     pipeline
         .audit
         .record_query(&crate::audit::AuditQueryInput {
@@ -574,6 +778,86 @@ async fn relay_mysql_response(
             latency_us: elapsed_us(prep.started),
         })?;
     Ok(())
+}
+
+/// Parses a MySQL binary protocol ResultSet row (`0x00` + null-bitmap + lenenc strings).
+fn parse_mysql_binary_string_row(pkt: &[u8], col_count: usize) -> Vec<Option<String>> {
+    let bitmap_len = (col_count + 9) / 8;
+    if pkt.len() < 1 + bitmap_len {
+        return vec![None; col_count];
+    }
+    let bitmap = &pkt[1..1 + bitmap_len];
+    let mut pos = 1 + bitmap_len;
+    let mut out = Vec::with_capacity(col_count);
+    for col in 0..col_count {
+        let byte_idx = (col + 2) / 8;
+        let bit_idx = (col + 2) % 8;
+        if (bitmap[byte_idx] & (1 << bit_idx)) != 0 {
+            out.push(None);
+            continue;
+        }
+        if let Some((len, next_pos)) = read_lenenc_int_local(pkt, pos) {
+            let end = next_pos.saturating_add(len).min(pkt.len());
+            out.push(Some(
+                String::from_utf8_lossy(&pkt[next_pos..end]).into_owned(),
+            ));
+            pos = end;
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+
+/// Encodes a MySQL binary protocol ResultSet row (`0x00` + null-bitmap + lenenc strings).
+fn encode_mysql_binary_string_row(cells: &[Option<String>]) -> Vec<u8> {
+    let bitmap_len = (cells.len() + 9) / 8;
+    let mut out = vec![0x00u8; 1 + bitmap_len];
+    for (col, cell) in cells.iter().enumerate() {
+        if cell.is_none() {
+            let byte_idx = (col + 2) / 8;
+            let bit_idx = (col + 2) % 8;
+            out[1 + byte_idx] |= 1 << bit_idx;
+        }
+    }
+    for cell in cells.iter().flatten() {
+        let bytes = cell.as_bytes();
+        write_lenenc_int_local(&mut out, bytes.len());
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+fn read_lenenc_int_local(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let first = *buf.get(pos)?;
+    match first {
+        0..=250 => Some((first as usize, pos + 1)),
+        0xFC => {
+            let v = u16::from_le_bytes([*buf.get(pos + 1)?, *buf.get(pos + 2)?]) as usize;
+            Some((v, pos + 3))
+        }
+        0xFD => {
+            let v = (*buf.get(pos + 1)? as usize)
+                | ((*buf.get(pos + 2)? as usize) << 8)
+                | ((*buf.get(pos + 3)? as usize) << 16);
+            Some((v, pos + 4))
+        }
+        _ => None,
+    }
+}
+
+fn write_lenenc_int_local(out: &mut Vec<u8>, len: usize) {
+    if len < 251 {
+        out.push(len as u8);
+    } else if len < 65536 {
+        out.push(0xFC);
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+    } else {
+        out.push(0xFD);
+        out.push((len & 0xFF) as u8);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push(((len >> 16) & 0xFF) as u8);
+    }
 }
 
 /// Builds a compliant MySQL/MariaDB `ERR_Packet` (`0xFF`) with error code, SQLSTATE, and scrubbed message.

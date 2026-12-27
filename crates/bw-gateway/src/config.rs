@@ -10,6 +10,43 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 
+const fn default_idle_in_tx_timeout_ms() -> u64 {
+    30_000
+}
+
+const fn default_max_explain_cost() -> f64 {
+    100_000.0
+}
+
+const fn default_max_response_bytes() -> u64 {
+    256 * 1024
+}
+
+const fn default_max_query_stream_ms() -> u64 {
+    30_000
+}
+
+const fn default_tls_handshake_timeout_ms() -> u64 {
+    5_000
+}
+
+const fn default_max_concurrent_tls_handshakes() -> usize {
+    128
+}
+
+/// Gateway enforcement deployment mode for zero-risk enterprise onboarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentMode {
+    /// Shadow / Observe mode: allow queries, log every would-be policy block & shadow-PII hit.
+    Observe,
+    /// Warn / Soft-Mask mode: allow queries while masking PII and emitting real-time alerts.
+    WarnSoftMask,
+    /// Full Enforcement mode (default): actively block policy & AST guardrail violations.
+    #[default]
+    Enforce,
+}
+
 /// Top-level `bw-gateway` configuration block loaded from `~/.backwrite/backwrite.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,18 +77,91 @@ pub struct GatewayNetConfig {
     pub mysql_proxy_port_range: String,
     /// Whether TLS 1.3 is enabled when certificate/key files are provided (default `true`).
     pub tls_enabled: bool,
+    /// When `true` (or when `mtls_enabled = true`), hard-reject plaintext STARTTLS/TCP connections before auth.
+    #[serde(default)]
+    pub require_tls: bool,
     /// Optional PEM certificate chain path for TLS termination.
     pub tls_cert_path: Option<String>,
     /// Optional PEM private key path for TLS termination.
     pub tls_key_path: Option<String>,
-    /// Whether mutual TLS client verification is required (`[ENT]`, default `false`).
+    /// Whether mutual TLS client verification is required (default `false`).
     pub mtls_enabled: bool,
+    /// Optional PEM CA bundle path used to verify client certificates when `mtls_enabled = true`.
+    #[serde(default)]
+    pub mtls_ca_cert_path: Option<String>,
+    /// Strict timeout for TLS handshakes in milliseconds (default `5_000`, mitigates slowloris).
+    #[serde(default = "default_tls_handshake_timeout_ms")]
+    pub tls_handshake_timeout_ms: u64,
+    /// Maximum concurrent in-flight TLS handshakes (default `128`).
+    #[serde(default = "default_max_concurrent_tls_handshakes")]
+    pub max_concurrent_tls_handshakes: usize,
+    /// Whether `Backwrite -> Upstream` TCP connections use TLS 1.3 (default `false` for local loopback).
+    #[serde(default)]
+    pub upstream_tls_enabled: bool,
+    /// Optional PEM root CA path used to verify upstream database server certificates (RDS/Cloud SQL/internal PKI).
+    #[serde(default)]
+    pub upstream_tls_ca_path: Option<String>,
+    /// Optional TLS SNI server name override when connecting to upstream over private VPC IPs / PrivateLink.
+    #[serde(default)]
+    pub upstream_tls_server_name: Option<String>,
+    /// Optional PEM client certificate chain for upstream mTLS (`Backwrite -> DB`, e.g. Cloud SQL / banking PG).
+    #[serde(default)]
+    pub upstream_client_cert_path: Option<String>,
+    /// Optional PEM client private key for upstream mTLS (`Backwrite -> DB`).
+    #[serde(default)]
+    pub upstream_client_key_path: Option<String>,
+    /// Explicit opt-in to allow TLS 1.2 on upstream legs (default `false`: TLS 1.3 only).
+    #[serde(default)]
+    pub upstream_allow_tls_1_2: bool,
     /// Maximum wire packet payload in bytes to mitigate oversized-packet DoS (default `16 MiB`).
     pub max_packet_bytes: usize,
     /// Idle client read timeout in milliseconds to mitigate slow-loris attacks (default `30_000`).
     pub client_read_timeout_ms: u64,
     /// Explicit local development mode; never permits malformed supplied credentials.
     pub allow_anonymous_local: bool,
+    /// Deployment enforcement mode (`observe`, `warn_soft_mask`, or `enforce`).
+    #[serde(default)]
+    pub deployment_mode: DeploymentMode,
+    /// Scoped `DeploymentMode` overrides keyed by table/keyspace, branch/database, or engine
+    /// (e.g., `{"payments": "enforce", "analytics": "observe"}`). Most-specific key wins.
+    #[serde(default)]
+    pub deployment_mode_overrides: std::collections::HashMap<String, DeploymentMode>,
+}
+
+impl GatewayNetConfig {
+    /// Resolves the effective [`DeploymentMode`] for `(engine, branch_or_db, table)`,
+    /// preferring the most specific override (`table` -> `branch_or_db` -> `engine` -> global default).
+    pub fn effective_deployment_mode(
+        &self,
+        engine: &str,
+        branch_or_db: &str,
+        table: Option<&str>,
+    ) -> DeploymentMode {
+        if let Some(tbl) = table {
+            let tbl_lc = tbl.trim().to_ascii_lowercase();
+            if let Some(&mode) = self.deployment_mode_overrides.get(&tbl_lc) {
+                return mode;
+            }
+            if let Some(bare) = tbl_lc.rsplit('.').next() {
+                if let Some(&mode) = self.deployment_mode_overrides.get(bare) {
+                    return mode;
+                }
+            }
+        }
+        if let Some(&mode) = self
+            .deployment_mode_overrides
+            .get(&branch_or_db.trim().to_ascii_lowercase())
+        {
+            return mode;
+        }
+        if let Some(&mode) = self
+            .deployment_mode_overrides
+            .get(&engine.trim().to_ascii_lowercase())
+        {
+            return mode;
+        }
+        self.deployment_mode
+    }
 }
 
 impl Default for GatewayNetConfig {
@@ -61,12 +171,24 @@ impl Default for GatewayNetConfig {
             pg_proxy_port_range: "6400-6499".to_string(),
             mysql_proxy_port_range: "6500-6599".to_string(),
             tls_enabled: true,
+            require_tls: false,
             tls_cert_path: None,
             tls_key_path: None,
             mtls_enabled: false,
+            mtls_ca_cert_path: None,
+            tls_handshake_timeout_ms: default_tls_handshake_timeout_ms(),
+            max_concurrent_tls_handshakes: default_max_concurrent_tls_handshakes(),
+            upstream_tls_enabled: false,
+            upstream_tls_ca_path: None,
+            upstream_tls_server_name: None,
+            upstream_client_cert_path: None,
+            upstream_client_key_path: None,
+            upstream_allow_tls_1_2: false,
             max_packet_bytes: 16 * 1024 * 1024,
             client_read_timeout_ms: 30_000,
             allow_anonymous_local: false,
+            deployment_mode: DeploymentMode::Enforce,
+            deployment_mode_overrides: std::collections::HashMap::new(),
         }
     }
 }
@@ -114,7 +236,13 @@ pub struct GuardrailsConfig {
     pub statement_timeout_ms: u64,
     /// Per-transaction `lock_timeout` injected via `SET LOCAL` in milliseconds (default `5_000`).
     pub lock_timeout_ms: u64,
-    /// Inject `SET app.agent_id / statement_timeout / lock_timeout` on PG wire startup (default `false` for mock compatibility; enable in production).
+    /// Per-session `idle_in_transaction_session_timeout` in milliseconds (default `30_000`).
+    #[serde(default = "default_idle_in_tx_timeout_ms")]
+    pub idle_in_transaction_timeout_ms: u64,
+    /// Maximum `EXPLAIN` planner total cost permitted before rejecting query (`0` = disabled, default `100_000.0`).
+    #[serde(default = "default_max_explain_cost")]
+    pub max_explain_cost: f64,
+    /// Inject `SET app.agent_id / statement_timeout / lock_timeout / idle_in_transaction_session_timeout` on PG wire startup.
     #[serde(default)]
     pub inject_session_context: bool,
     /// Run live upstream `EXPLAIN` pre-flight check before forwarding `SELECT` queries when `block_seq_scan_over_rows > 0`.
@@ -132,6 +260,8 @@ impl Default for GuardrailsConfig {
             block_seq_scan_over_rows: 50_000,
             statement_timeout_ms: 15_000,
             lock_timeout_ms: 5_000,
+            idle_in_transaction_timeout_ms: default_idle_in_tx_timeout_ms(),
+            max_explain_cost: default_max_explain_cost(),
             inject_session_context: false,
             preflight_explain: false,
         }
@@ -152,6 +282,12 @@ pub struct LimitsConfig {
     pub max_rows_per_minute: u64,
     /// Maximum bytes returned per minute per agent (default `64 MiB`).
     pub max_bytes_per_minute: u64,
+    /// Hard per-response payload byte ceiling (default `256 KiB` = `262_144` bytes; `0` disables).
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: u64,
+    /// Maximum streaming duration for a single query response in milliseconds (default `30_000`; `0` disables).
+    #[serde(default = "default_max_query_stream_ms")]
+    pub max_query_stream_ms: u64,
     /// Consecutive `DENY` violations before auto-tripping the agent circuit breaker (default `10`).
     pub circuit_breaker_denies: u32,
     /// Cooldown seconds before a tripped circuit breaker can reset (default `300`).
@@ -166,6 +302,8 @@ impl Default for LimitsConfig {
             max_connections_per_branch: 64,
             max_rows_per_minute: 100_000,
             max_bytes_per_minute: 64 * 1024 * 1024,
+            max_response_bytes: default_max_response_bytes(),
+            max_query_stream_ms: default_max_query_stream_ms(),
             circuit_breaker_denies: 10,
             circuit_breaker_cooldown_sec: 300,
         }

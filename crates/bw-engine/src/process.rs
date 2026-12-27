@@ -56,7 +56,24 @@ fn bounded_read(path: &std::path::Path, maximum: u64) -> EngineResult<Option<Vec
 
 // Serializes publication and cleanup across independent CLI/daemon processes.
 // The lock file is permanent: unlinking it would split contenders across inodes.
-fn ownership_lock(paths: &InstancePaths) -> EngineResult<fs::File> {
+struct OwnershipLock {
+    _file: fs::File,
+}
+impl Drop for OwnershipLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the guard still owns the descriptor. Explicit unlock ends
+            // publication ownership even when a fork/dup inherited that open file
+            // description before exec; unowned descriptors cannot prolong it.
+            unsafe {
+                libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+fn ownership_lock(paths: &InstancePaths) -> EngineResult<OwnershipLock> {
     #[cfg(unix)]
     {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
@@ -75,7 +92,7 @@ fn ownership_lock(paths: &InstancePaths) -> EngineResult<fs::File> {
                 std::io::Error::last_os_error(),
             ));
         }
-        Ok(file)
+        Ok(OwnershipLock { _file: file })
     }
     #[cfg(windows)]
     {
@@ -87,6 +104,7 @@ fn ownership_lock(paths: &InstancePaths) -> EngineResult<fs::File> {
             .truncate(false)
             .share_mode(0)
             .open(paths.run_dir.join("ownership.lock"))
+            .map(|file| OwnershipLock { _file: file })
             .map_err(|e| {
                 if e.raw_os_error() == Some(32) {
                     return EngineError::io(
@@ -644,6 +662,17 @@ pub(crate) async fn terminate(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn ownership_lock_release_does_not_wait_for_inherited_descriptors() {
+        let (_home, paths) = fixture();
+        let guard = ownership_lock(&paths).unwrap();
+        let inherited = guard._file.try_clone().unwrap();
+        drop(guard);
+        assert!(ownership_lock(&paths).is_ok());
+        drop(inherited);
+    }
+
     use std::time::Duration;
     use tokio::{
         io::AsyncReadExt,

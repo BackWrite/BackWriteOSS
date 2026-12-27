@@ -5,11 +5,14 @@
 //! [`GatewayPipeline`] and [`GatewayServer`] connection multiplexer.
 
 pub mod clickhouse;
+pub mod conn_tracker;
 pub mod embedded;
 pub mod mariadb;
+pub mod mongo;
 pub mod mysql;
 pub mod postgres;
 pub mod resp;
+pub mod upstream;
 
 use crate::ast_guard::{parse_and_guard_sql, rewrite_sql, ParsedSql, RewrittenSql, SqlDialect};
 use crate::audit::{AuditLogger, AuditQueryInput, GatewayTraceEvent, TraceStage};
@@ -105,6 +108,12 @@ pub struct GatewayPipeline {
     pub audit: AuditLogger,
     /// Live per-branch table -> columns metadata cache for `SELECT *` expansion on TCP wire proxies.
     pub schema_cache: BranchSchemaCache,
+    /// Lock-free hot-synced certificate revocation list (full 64-hex SHA-256 fingerprints).
+    pub revoked_certs: crate::auth::RevokedCertStore,
+    /// Live TCP/HTTP connection tracker with `<100ms` kill-switch revocation.
+    pub conn_tracker: conn_tracker::ProxyConnTracker,
+    /// Durable wire-level HITL approval pause/hold queue (`gateway_hitl.sqlite`).
+    pub hitl: crate::hitl::HitlApprovalQueue,
 }
 
 impl GatewayPipeline {
@@ -336,10 +345,30 @@ impl GatewayPipeline {
                     reason: &decision.reason,
                     started,
                 });
-                return Err(GatewayError::PolicyDenied {
-                    layer: decision.decided_by_layer,
-                    reason: decision.reason,
-                });
+                let eff_mode = self.config.gateway.effective_deployment_mode(
+                    engine.as_str(),
+                    branch_id,
+                    parsed.tables.first().map(String::as_str),
+                );
+                if matches!(
+                    eff_mode,
+                    crate::config::DeploymentMode::Observe
+                        | crate::config::DeploymentMode::WarnSoftMask
+                ) {
+                    tracing::warn!(
+                        mode = ?eff_mode,
+                        agent_id = %session.agent_id,
+                        branch_id,
+                        layer = decision.decided_by_layer,
+                        reason = %decision.reason,
+                        "deployment_mode shadow/warn: would-be policy deny logged without blocking"
+                    );
+                } else {
+                    return Err(GatewayError::PolicyDenied {
+                        layer: decision.decided_by_layer,
+                        reason: decision.reason,
+                    });
+                }
             }
             EnforcementOutcome::RequireApproval => {
                 let approval_id =
@@ -486,9 +515,20 @@ impl GatewayPipeline {
                     None => out_row.push(None),
                     Some(raw_val) => {
                         let aad = format!("{tbl_prefix}.{col_name}");
-                        let transformed = self
+                        let mut transformed = self
                             .crypto
                             .transform_for_read(&raw_val, pol, col_name, &aad)?;
+                        if ctx.session.role != crate::auth::GatewayRole::Admin {
+                            if let Some(s) = transformed {
+                                let dlp = crate::dlp::redact_content_dlp(&s);
+                                if !dlp.findings.is_empty() {
+                                    self.audit.metrics().record_dlp_findings(&dlp.findings);
+                                    transformed = Some(dlp.redacted);
+                                } else {
+                                    transformed = Some(s);
+                                }
+                            }
+                        }
                         if let Some(ref s) = transformed {
                             egress_bytes =
                                 egress_bytes.saturating_add(u64::try_from(s.len()).unwrap_or(0));
@@ -744,10 +784,30 @@ impl GatewayServer {
                 self.pipeline.config.gateway.tls_cert_path.as_deref(),
                 self.pipeline.config.gateway.tls_key_path.as_deref(),
             ) {
-                (Some(cert), Some(key)) => Some(crate::auth::load_tls_server_config(
-                    std::path::Path::new(cert),
-                    std::path::Path::new(key),
-                )?),
+                (Some(cert), Some(key)) => {
+                    let ca_path = if self.pipeline.config.gateway.mtls_enabled {
+                        let ca = self
+                            .pipeline
+                            .config
+                            .gateway
+                            .mtls_ca_cert_path
+                            .as_deref()
+                            .ok_or_else(|| {
+                                GatewayError::Tls(
+                                    "gateway.mtls_enabled=true requires gateway.mtls_ca_cert_path"
+                                        .into(),
+                                )
+                            })?;
+                        Some(std::path::Path::new(ca))
+                    } else {
+                        None
+                    };
+                    Some(crate::auth::load_tls_server_config_with_mtls(
+                        std::path::Path::new(cert),
+                        std::path::Path::new(key),
+                        ca_path,
+                    )?)
+                }
                 (Some(_), None) | (None, Some(_)) => {
                     return Err(GatewayError::Tls(
                         "both gateway.tls_cert_path and gateway.tls_key_path must be set".into(),
@@ -773,22 +833,35 @@ impl GatewayServer {
                     .await
                 }
                 EngineKind::Mysql => {
-                    mysql::serve_mysql_listener(
+                    mysql::serve_mysql_listener_tls(
                         listener,
                         pipeline,
                         route_bg,
                         default_session,
                         SqlDialect::Mysql,
+                        tls_cfg,
                         shutdown_rx,
                     )
                     .await
                 }
                 EngineKind::Mariadb => {
-                    mariadb::serve_mariadb_listener(
+                    mariadb::serve_mariadb_listener_tls(
                         listener,
                         pipeline,
                         route_bg,
                         default_session,
+                        tls_cfg,
+                        shutdown_rx,
+                    )
+                    .await
+                }
+                EngineKind::Mongodb => {
+                    mongo::serve_mongo_listener_tls(
+                        listener,
+                        pipeline,
+                        route_bg,
+                        default_session,
+                        tls_cfg,
                         shutdown_rx,
                     )
                     .await

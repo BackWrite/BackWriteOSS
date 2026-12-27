@@ -537,6 +537,41 @@ impl PiiTransformer for CryptoEngine {
     }
 }
 
+impl CryptoEngine {
+    /// Computes a deterministic, tenant-scoped vaultless token (`tok_<kind>_<16-hex>`)
+    /// using HMAC-SHA256 keyed by the active blind-index subkey + `tenant_id` + `entity_kind`.
+    /// Agents can safely `JOIN`, `GROUP BY`, and `COUNT(DISTINCT)` on tokenized PANs/IBANs/emails
+    /// without last-4 collisions and without cross-tenant correlation.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::Crypto`] if HMAC initialization fails.
+    pub fn deterministic_token(
+        &self,
+        tenant_id: &str,
+        entity_kind: &str,
+        plaintext: &str,
+    ) -> GatewayResult<String> {
+        let normalized = plaintext.trim().to_ascii_lowercase();
+        let kind_slug: String = entity_kind
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let subkey = self.keys.blind_index_key(self.keys.active_version())?;
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&subkey[..])
+            .map_err(|e| GatewayError::Crypto(format!("init deterministic token HMAC: {e}")))?;
+        mac.update(b"bw:tok:v1:");
+        mac.update(tenant_id.trim().as_bytes());
+        mac.update(b":");
+        mac.update(kind_slug.as_bytes());
+        mac.update(b":");
+        mac.update(normalized.as_bytes());
+        let digest = mac.finalize().into_bytes();
+        Ok(format!("tok_{kind_slug}_{}", hex::encode(&digest[..8])))
+    }
+}
+
 /// Applies format-preserving masking (`j***@acme.com`, `***-**-1234`, `***-***-4567`).
 pub fn mask_read_format(plaintext: &str, column_hint: &str) -> String {
     let trimmed = plaintext.trim();
@@ -561,6 +596,29 @@ pub fn mask_read_format(plaintext: &str, column_hint: &str) -> String {
             .collect();
         return format!("***-**-{tail}");
     }
+    if hint.contains("pan") || hint.contains("card") || crate::dlp::is_valid_luhn(trimmed) {
+        let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 13 {
+            let last4 = &digits[digits.len() - 4..];
+            // PCI DSS 4.0.1 Req 3.4.1 optional BIN-preserving (`first6_last4`) mode
+            if hint.contains("bin") || hint.contains("first6_last4") {
+                return mask_pan_bin_preserving(&digits);
+            }
+            return format!("****-****-****-{last4}");
+        }
+    }
+    if hint.contains("iban") || crate::dlp::is_valid_iban_mod97(trimmed) {
+        let clean: String = trimmed
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if clean.len() >= 15 {
+            let prefix = &clean[..4];
+            let last2 = &clean[clean.len() - 2..];
+            return format!("{prefix} **** **** **** **{last2}");
+        }
+    }
     if hint.contains("phone") || hint.contains("mobile") {
         let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
         let last4 = if digits.len() >= 4 {
@@ -576,6 +634,20 @@ pub fn mask_read_format(plaintext: &str, column_hint: &str) -> String {
     } else {
         format!("{}***{}", chars[0], chars[chars.len() - 1])
     }
+}
+
+/// PCI DSS 4.0.1 Req 3.4.1 optional BIN-preserving PAN mask (`4532-01**-****-0366`)
+/// displaying the first 6 digits (BIN) and last 4 digits so support/fraud teams can
+/// identify card networks without requiring `AllowPlaintext`.
+pub fn mask_pan_bin_preserving(pan: &str) -> String {
+    let digits: String = pan.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 13 {
+        return "****-****-****-****".to_string();
+    }
+    let first4 = &digits[..4];
+    let bin56 = &digits[4..6];
+    let last4 = &digits[digits.len() - 4..];
+    format!("{first4}-{bin56}**-****-{last4}")
 }
 
 /// Scrubs side-channel PII leaks from database `ErrorResponse`, `NoticeResponse`,
@@ -621,9 +693,59 @@ pub fn scrub_error_message(message: &str) -> String {
         out = re.replace_all(&out, "bw_tok_<redacted>").into_owned();
     }
     if let Some(re) = URI_PASS_RE
-        .get_or_init(|| Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s]+)(@)").ok())
+        .get_or_init(|| Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]*:)([^@\s]+)(@)").ok())
     {
         out = re.replace_all(&out, "${1}***${3}").into_owned();
+    }
+
+    // Strip internal VPC private IPv4/ports, cloud metadata IP (169.254.169.254),
+    // IPv6 link-local/ULA/loopback (fe80::, fc00::/fd00::, ::1), managed DB hostnames, and stack traces.
+    static PRIVATE_IP_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = PRIVATE_IP_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.0\.0\.1|169\.254\.169\.254)(?::\d{1,5})?\b",
+        )
+        .ok()
+    }) {
+        out = re.replace_all(&out, "<redacted_host>").into_owned();
+    }
+    static IPV6_PRIV_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = IPV6_PRIV_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\[?(?:fe80:[0-9a-f:]+|f[cd][0-9a-f]{2}:[0-9a-f:]+|::1)\]?(?::\d{1,5})?)")
+            .ok()
+    }) {
+        out = re.replace_all(&out, "<redacted_host>").into_owned();
+    }
+    static INTERNAL_HOST_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = INTERNAL_HOST_RE.get_or_init(|| {
+        Regex::new(r"\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:internal|local|svc\.cluster\.local|rds\.amazonaws\.com|database\.azure\.com|neon\.tech|supabase\.co|cloudsql|cloud\.google\.com|goog)(?::\d{1,5})?\b")
+            .ok()
+    }) {
+        out = re.replace_all(&out, "<redacted_host>").into_owned();
+    }
+    // Neutralize Postgres `DETAIL:` / `HINT:` / `CONTEXT:` lines that echo offending row values
+    static PG_DETAIL_LINE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = PG_DETAIL_LINE_RE.get_or_init(|| {
+        Regex::new(r"(?im)^(\s*(?:DETAIL|HINT|CONTEXT):\s*)(.+)$").ok()
+    }) {
+        out = re
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                let prefix = &caps[1];
+                let body = &caps[2];
+                let dlp = crate::dlp::redact_content_dlp(body);
+                format!("{prefix}{}", dlp.redacted)
+            })
+            .into_owned();
+    }
+    if let Some(bt_idx) = out.find("stack backtrace:") {
+        out.truncate(bt_idx);
+        out.push_str("<redacted_stacktrace>");
+    }
+
+    // Also run Streaming Content DLP on error text (catches IBANs, JWTs, AWS/Stripe keys).
+    let dlp = crate::dlp::redact_content_dlp(&out);
+    if !dlp.findings.is_empty() {
+        out = dlp.redacted;
     }
 
     out

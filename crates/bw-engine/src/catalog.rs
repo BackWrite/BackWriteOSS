@@ -175,6 +175,14 @@ impl EngineKind {
             _ => None,
         }
     }
+
+    /// Parses an engine name including wire-compatible protocol aliases (`"redis"` -> `Valkey`).
+    pub fn parse_wire_alias(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "redis" => Some(EngineKind::Valkey),
+            _ => Self::parse(raw),
+        }
+    }
 }
 
 impl fmt::Display for EngineKind {
