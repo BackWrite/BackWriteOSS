@@ -1048,22 +1048,25 @@ pub(crate) async fn gateway_revoke(
     if payload.all {
         killed += gw.pipeline().conn_tracker.set_emergency_paused(true);
     }
-    let _ = gw.pipeline().audit.record_query(&bw_gateway::AuditQueryInput {
-        trace_id: &format!("rev-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
-        agent_id: &actor,
-        role: GatewayRole::Admin,
-        branch_id: "control-plane",
-        engine: EngineKind::Postgres,
-        raw_sql: &format!(
-            "GATEWAY_REVOKE killed={killed} all={} agent={:?} token={:?} tunnel={:?}",
-            payload.all, payload.agent_id, payload.token_id, payload.tunnel_id
-        ),
-        tables_touched: &[],
-        columns_masked: &[],
-        rows_returned: killed as u64,
-        outcome: EnforcementOutcome::Allow,
-        latency_us: 0,
-    });
+    let _ = gw
+        .pipeline()
+        .audit
+        .record_query(&bw_gateway::AuditQueryInput {
+            trace_id: &format!("rev-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            agent_id: &actor,
+            role: GatewayRole::Admin,
+            branch_id: "control-plane",
+            engine: EngineKind::Postgres,
+            raw_sql: &format!(
+                "GATEWAY_REVOKE killed={killed} all={} agent={:?} token={:?} tunnel={:?}",
+                payload.all, payload.agent_id, payload.token_id, payload.tunnel_id
+            ),
+            tables_touched: &[],
+            columns_masked: &[],
+            rows_returned: killed as u64,
+            outcome: EnforcementOutcome::Allow,
+            latency_us: 0,
+        });
     Ok(Json(serde_json::json!({
         "revoked": true,
         "actor": actor,
@@ -1104,20 +1107,25 @@ pub(crate) async fn approve_hitl_request(
         .pipeline()
         .hitl
         .approve(&id, &actor, payload.note.as_deref())?;
-    let _ = gw.pipeline().audit.record_query(&bw_gateway::AuditQueryInput {
-        trace_id: &format!("hitl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
-        agent_id: &actor,
-        role: GatewayRole::Admin,
-        branch_id: "hitl",
-        engine: EngineKind::Postgres,
-        raw_sql: &format!("HITL_APPROVE id={id} approved_by={actor}"),
-        tables_touched: &[],
-        columns_masked: &[],
-        rows_returned: 0,
-        outcome: EnforcementOutcome::Allow,
-        latency_us: 0,
-    });
-    Ok(Json(serde_json::json!({ "resolution": res, "approved_by": actor })))
+    let _ = gw
+        .pipeline()
+        .audit
+        .record_query(&bw_gateway::AuditQueryInput {
+            trace_id: &format!("hitl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            agent_id: &actor,
+            role: GatewayRole::Admin,
+            branch_id: "hitl",
+            engine: EngineKind::Postgres,
+            raw_sql: &format!("HITL_APPROVE id={id} approved_by={actor}"),
+            tables_touched: &[],
+            columns_masked: &[],
+            rows_returned: 0,
+            outcome: EnforcementOutcome::Allow,
+            latency_us: 0,
+        });
+    Ok(Json(
+        serde_json::json!({ "resolution": res, "approved_by": actor }),
+    ))
 }
 
 /// `POST /v1/gateway/approvals/{id}/reject` — rejects a held HITL request (human/admin only).
@@ -1135,20 +1143,25 @@ pub(crate) async fn reject_hitl_request(
         .pipeline()
         .hitl
         .reject(&id, &actor, payload.note.as_deref())?;
-    let _ = gw.pipeline().audit.record_query(&bw_gateway::AuditQueryInput {
-        trace_id: &format!("hitl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
-        agent_id: &actor,
-        role: GatewayRole::Admin,
-        branch_id: "hitl",
-        engine: EngineKind::Postgres,
-        raw_sql: &format!("HITL_REJECT id={id} rejected_by={actor}"),
-        tables_touched: &[],
-        columns_masked: &[],
-        rows_returned: 0,
-        outcome: EnforcementOutcome::Deny,
-        latency_us: 0,
-    });
-    Ok(Json(serde_json::json!({ "resolution": res, "rejected_by": actor })))
+    let _ = gw
+        .pipeline()
+        .audit
+        .record_query(&bw_gateway::AuditQueryInput {
+            trace_id: &format!("hitl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            agent_id: &actor,
+            role: GatewayRole::Admin,
+            branch_id: "hitl",
+            engine: EngineKind::Postgres,
+            raw_sql: &format!("HITL_REJECT id={id} rejected_by={actor}"),
+            tables_touched: &[],
+            columns_masked: &[],
+            rows_returned: 0,
+            outcome: EnforcementOutcome::Deny,
+            latency_us: 0,
+        });
+    Ok(Json(
+        serde_json::json!({ "resolution": res, "rejected_by": actor }),
+    ))
 }
 
 /// `GET /v1/gateway/audit/risk-report` — generates an Observe-mode risk report from audit history.
@@ -1159,7 +1172,9 @@ pub(crate) async fn audit_risk_report(
     state.check_auth(&headers)?;
     let gw = state.gateway()?;
     let report = gw.pipeline().audit.generate_risk_report()?;
-    Ok(Json(serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?))
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
 }
 
 /// `GET /v1/gateway/audit/verify` — verifies the cryptographic SHA-256 + Ed25519 audit hash chain.
@@ -1170,7 +1185,9 @@ pub(crate) async fn audit_verify_chain(
     state.check_auth(&headers)?;
     let gw = state.gateway()?;
     let report = gw.pipeline().audit.verify_chain()?;
-    Ok(Json(serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?))
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1200,7 +1217,9 @@ pub(crate) async fn dba_explain(
         _ => bw_migrate::explain::ExplainEngine::Postgres,
     };
     let analysis = bw_migrate::explain::analyze_explain(engine, &payload.plan);
-    Ok(Json(serde_json::to_value(analysis).map_err(|e| ApiError::Internal(e.to_string()))?))
+    Ok(Json(
+        serde_json::to_value(analysis).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1272,7 +1291,9 @@ pub(crate) async fn dba_verify_ledger(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state.check_auth(&headers)?;
     let report = bw_migrate::perf_verify::verify_ledger_invariants(&payload.entries);
-    Ok(Json(serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?))
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
 }
 
 /// `GET /v1/gateway/engines` — lists all engines in `AdvancedEngineRegistry` with honest `proxy_status`.
@@ -1283,7 +1304,85 @@ pub(crate) async fn list_advanced_engines(
     state.check_auth(&headers)?;
     let reg = bw_gateway::engines::AdvancedEngineRegistry::with_all_builtins();
     let engines = reg.list_engines(None, None);
-    Ok(Json(serde_json::json!({ "engines": engines, "count": engines.len() })))
+    Ok(Json(
+        serde_json::json!({ "engines": engines, "count": engines.len() }),
+    ))
+}
+
+/// `POST /v1/gateway/sync/mesh-peers` — authenticates NetBird or Headscale peer-identity
+/// webhooks (HMAC-SHA256 via `X-Backwrite-Signature` / `X-Hub-Signature-256` when
+/// `BACKWRITE_MESH_WEBHOOK_SECRET` is configured, or standard daemon auth) and syncs
+/// each peer into `GatewayPolicyEngine` (`AgentAclPolicy`) with immediate revocation for
+/// offline/disconnected peers.
+pub(crate) async fn sync_mesh_peers(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(secret) = state.mesh_webhook_secret() {
+        let sig = headers
+            .get("x-backwrite-signature")
+            .or_else(|| headers.get("x-hub-signature-256"))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !bw_connectivity::tunnels::verify_mesh_webhook_hmac(secret, &body, sig) {
+            return Err(ApiError::Unauthorized(
+                "invalid mesh peer webhook HMAC signature".to_string(),
+            ));
+        }
+    } else {
+        state.check_auth(&headers)?;
+    }
+
+    let webhook: bw_connectivity::tunnels::MeshPeerWebhook = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid mesh peer webhook JSON: {e}")))?;
+    let deltas = bw_connectivity::tunnels::translate_mesh_webhook(&webhook);
+
+    let gw = state.gateway()?;
+    let pipe = gw.pipeline();
+    let mut upserted = 0usize;
+    let mut revoked = 0usize;
+    let mut skipped_stale = 0usize;
+
+    for delta in &deltas {
+        if delta.active {
+            let acl = bw_gateway::acl::AgentAclPolicy {
+                agent_id: delta.agent_id.clone(),
+                policy_version: delta.policy_version,
+                mode: bw_gateway::acl::PolicyMode::Enforce,
+                default_deny_unlisted: !delta.allowed_schemas.is_empty(),
+                schemas: bw_gateway::acl::AllowDenyGlob {
+                    allowed: delta.allowed_schemas.clone(),
+                    denied: Vec::new(),
+                },
+                tables: bw_gateway::acl::ActionScopedAllowDeny {
+                    read_allowed: Vec::new(),
+                    write_allowed: Vec::new(),
+                    ddl_allowed: Vec::new(),
+                    denied: delta.blocked_tables.clone(),
+                },
+                collections: bw_gateway::acl::ActionScopedAllowDeny::default(),
+                columns: bw_gateway::acl::ColumnAclPolicy::default(),
+                block_select_star_on_restricted: true,
+            };
+            match pipe.policy.upsert_agent_acl(acl) {
+                Ok(_) => upserted += 1,
+                Err(_) => skipped_stale += 1,
+            }
+        } else {
+            let _ = pipe.policy.remove_agent_policy(&delta.agent_id);
+            let _ = pipe.conn_tracker.revoke_agent(&delta.agent_id);
+            revoked += 1;
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "synced": deltas.len(),
+        "upserted": upserted,
+        "revoked": revoked,
+        "skipped_stale": skipped_stale,
+        "peers": deltas,
+    })))
 }
 
 #[cfg(test)]

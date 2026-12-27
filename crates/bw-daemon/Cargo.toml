@@ -19,6 +19,7 @@ sha2.workspace = true
 hex.workspace = true
 subtle.workspace = true
 bw-cdc = { path = "../bw-cdc" }
+bw-connectivity = { path = "../bw-connectivity" }
 bw-cow = { path = "../bw-cow" }
 bw-engine = { path = "../bw-engine" }
 bw-gateway = { path = "../bw-gateway" }
@@ -39,6 +40,8 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+hmac.workspace = true
 reqwest.workspace = true
+rsa.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true

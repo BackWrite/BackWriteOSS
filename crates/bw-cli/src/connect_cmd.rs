@@ -29,9 +29,149 @@ pub struct ConnectArgs {
     /// Hard maximum lifetime of each accepted connection, not an idle timeout.
     #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub max_session_sec: u64,
+    /// Spawn an AWS SSM Session Manager port-forward tunnel via this EC2 instance ID before dialing.
+    #[arg(long)]
+    pub ssm: Option<String>,
+    /// AWS region for `--ssm` (optional; falls back to AWS CLI default profile region).
+    #[arg(long)]
+    pub ssm_region: Option<String>,
+    /// AWS CLI profile name for `--ssm`.
+    #[arg(long)]
+    pub aws_profile: Option<String>,
+    /// Spawn a GCP IAP TCP tunnel via this Compute Engine instance name before dialing.
+    #[arg(long)]
+    pub iap: Option<String>,
+    /// GCP zone for `--iap` (e.g. `us-central1-a`).
+    #[arg(long)]
+    pub iap_zone: Option<String>,
+    /// GCP project ID for `--iap`.
+    #[arg(long)]
+    pub iap_project: Option<String>,
+    /// Remote host forwarded from the SSM bastion (defaults to the alias target host).
+    #[arg(long)]
+    pub remote_host: Option<String>,
+    /// Remote port forwarded through `--ssm` or `--iap` (defaults to the alias target port).
+    #[arg(long)]
+    pub remote_port: Option<u16>,
+    /// Seconds to wait for the SSM/IAP local forwarded port to accept TCP connections.
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=120))]
+    pub tunnel_timeout_sec: u64,
+}
+
+/// Builds `aws ssm start-session` CLI arguments for local port-forwarding.
+pub fn build_ssm_port_forward_args(
+    instance_id: &str,
+    remote_host: Option<&str>,
+    remote_port: u16,
+    local_port: u16,
+    region: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        !instance_id.trim().is_empty(),
+        "AWS SSM instance ID must not be empty"
+    );
+    let mut args = vec![
+        "ssm".to_string(),
+        "start-session".to_string(),
+        "--target".to_string(),
+        instance_id.trim().to_string(),
+    ];
+    if let Some(r) = region.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--region".to_string());
+        args.push(r.to_string());
+    }
+    if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--profile".to_string());
+        args.push(p.to_string());
+    }
+    if let Some(host) = remote_host.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--document-name".to_string());
+        args.push("AWS-StartPortForwardingSessionToRemoteHost".to_string());
+        args.push("--parameters".to_string());
+        args.push(
+            serde_json::json!({
+                "host": [host],
+                "portNumber": [remote_port.to_string()],
+                "localPortNumber": [local_port.to_string()],
+            })
+            .to_string(),
+        );
+    } else {
+        args.push("--document-name".to_string());
+        args.push("AWS-StartPortForwardingSession".to_string());
+        args.push("--parameters".to_string());
+        args.push(
+            serde_json::json!({
+                "portNumber": [remote_port.to_string()],
+                "localPortNumber": [local_port.to_string()],
+            })
+            .to_string(),
+        );
+    }
+    Ok(args)
+}
+
+/// Builds `gcloud compute start-iap-tunnel` CLI arguments for local TCP port-forwarding.
+pub fn build_iap_tunnel_args(
+    instance: &str,
+    remote_port: u16,
+    local_port: u16,
+    zone: Option<&str>,
+    project: Option<&str>,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        !instance.trim().is_empty(),
+        "GCP IAP instance name must not be empty"
+    );
+    let mut args = vec![
+        "compute".to_string(),
+        "start-iap-tunnel".to_string(),
+        instance.trim().to_string(),
+        remote_port.to_string(),
+        format!("--local-host-port=127.0.0.1:{local_port}"),
+    ];
+    if let Some(z) = zone.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("--zone={z}"));
+    }
+    if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("--project={p}"));
+    }
+    Ok(args)
+}
+
+async fn wait_for_local_tunnel_port(
+    port: u16,
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().context("poll cloud tunnel child")? {
+            anyhow::bail!("{label} exited before opening 127.0.0.1:{port} (status={status})");
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill().await;
+            anyhow::bail!(
+                "timed out after {}s waiting for {label} to open 127.0.0.1:{port}",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 }
 
 pub async fn run(home: &Path, args: ConnectArgs, json: bool) -> Result<()> {
+    if args.ssm.is_some() && args.iap.is_some() {
+        anyhow::bail!("pass either --ssm or --iap, not both");
+    }
     let path = args
         .registry
         .unwrap_or_else(|| home.join("connectivity.toml"));
@@ -58,6 +198,81 @@ pub async fn run(home: &Path, args: ConnectArgs, json: bool) -> Result<()> {
             *file = base.join(&*file);
         }
     }
+
+    let mut cloud_tunnel_child: Option<tokio::process::Child> = None;
+    let mut transport_label = "verified_tls";
+
+    if let Some(ref instance_id) = args.ssm {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .context("allocate ephemeral loopback port for SSM tunnel")?;
+        let tunnel_port = probe.local_addr()?.port();
+        drop(probe);
+
+        let remote_port = args.remote_port.unwrap_or(target.port);
+        let remote_host = args
+            .remote_host
+            .as_deref()
+            .or_else(|| (!target.host.is_empty()).then_some(target.host.as_str()));
+        let ssm_args = build_ssm_port_forward_args(
+            instance_id,
+            remote_host,
+            remote_port,
+            tunnel_port,
+            args.ssm_region.as_deref(),
+            args.aws_profile.as_deref(),
+        )?;
+        let mut child = tokio::process::Command::new("aws")
+            .args(&ssm_args)
+            .kill_on_drop(true)
+            .spawn()
+            .context("failed to spawn `aws ssm start-session` (install AWS CLI v2 + session-manager-plugin)")?;
+        wait_for_local_tunnel_port(
+            tunnel_port,
+            &mut child,
+            Duration::from_secs(args.tunnel_timeout_sec),
+            "AWS SSM tunnel",
+        )
+        .await?;
+        target.host = "127.0.0.1".to_string();
+        target.port = tunnel_port;
+        target.allow_loopback = true;
+        cloud_tunnel_child = Some(child);
+        transport_label = "aws_ssm_verified_tls";
+    } else if let Some(ref instance_name) = args.iap {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .context("allocate ephemeral loopback port for GCP IAP tunnel")?;
+        let tunnel_port = probe.local_addr()?.port();
+        drop(probe);
+
+        let remote_port = args.remote_port.unwrap_or(target.port);
+        let iap_args = build_iap_tunnel_args(
+            instance_name,
+            remote_port,
+            tunnel_port,
+            args.iap_zone.as_deref(),
+            args.iap_project.as_deref(),
+        )?;
+        let mut child = tokio::process::Command::new("gcloud")
+            .args(&iap_args)
+            .kill_on_drop(true)
+            .spawn()
+            .context(
+                "failed to spawn `gcloud compute start-iap-tunnel` (install Google Cloud SDK)",
+            )?;
+        wait_for_local_tunnel_port(
+            tunnel_port,
+            &mut child,
+            Duration::from_secs(args.tunnel_timeout_sec),
+            "GCP IAP tunnel",
+        )
+        .await?;
+        target.host = "127.0.0.1".to_string();
+        target.port = tunnel_port;
+        target.allow_loopback = true;
+        cloud_tunnel_child = Some(child);
+        transport_label = "gcp_iap_verified_tls";
+    }
+
     let bridge = Bridge::bind(
         target,
         BridgeOptions {
@@ -72,16 +287,20 @@ pub async fn run(home: &Path, args: ConnectArgs, json: bool) -> Result<()> {
     if json {
         println!(
             "{}",
-            serde_json::json!({"alias": args.alias, "local_addr": address.to_string(), "transport": "verified_tls"})
+            serde_json::json!({"alias": args.alias, "local_addr": address.to_string(), "transport": transport_label})
         );
     } else {
-        println!("Bridge listening on {address}; gateway TLS is verified per connection. Ctrl-C to stop.");
+        println!("Bridge listening on {address} ({transport_label}); gateway TLS is verified per connection. Ctrl-C to stop.");
     }
-    bridge
+    let res = bridge
         .run(async {
             let _ = tokio::signal::ctrl_c().await;
         })
-        .await
+        .await;
+    if let Some(mut child) = cloud_tunnel_child {
+        let _ = child.kill().await;
+    }
+    res
 }
 
 /// Generate a zero-password virtual connection URI (`bw uri <alias> --format ...`).
@@ -521,7 +740,11 @@ pub fn run_engines(action: EnginesCommands, json: bool) -> Result<()> {
     let registry = AdvancedEngineRegistry::with_all_builtins();
     match action {
         EnginesCommands::List { tier } => {
-            let tier_filter = match tier.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            let tier_filter = match tier
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
                 None => None,
                 Some("core-local" | "core") => Some(EngineTier::CoreLocal),
                 Some("tier1" | "1") => Some(EngineTier::Tier1),
@@ -620,7 +843,10 @@ pub fn run_perf(args: PerfArgs, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&alerts)?);
     } else if alerts.is_empty() {
-        println!("No N+1 query loops detected across {} queries.", lines.len());
+        println!(
+            "No N+1 query loops detected across {} queries.",
+            lines.len()
+        );
     } else {
         for a in &alerts {
             println!("N+1 ALERT ({}x): {}", a.executions, a.fingerprint);
@@ -650,7 +876,10 @@ pub fn run_verify_ledger(args: VerifyLedgerArgs, json: bool) -> Result<()> {
             report.total_debits, report.total_credits
         );
     } else {
-        println!("FAILED: {} ledger invariant violation(s):", report.violations.len());
+        println!(
+            "FAILED: {} ledger invariant violation(s):",
+            report.violations.len()
+        );
         for v in &report.violations {
             println!("  - {v}");
         }
@@ -692,4 +921,55 @@ pub fn run_backfill(args: BackfillArgs, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssm_port_forward_args_support_remote_host_and_direct_instance() {
+        let remote = build_ssm_port_forward_args(
+            "i-0123456789abcdef0",
+            Some("prod.cluster-xyz.us-east-1.rds.amazonaws.com"),
+            5432,
+            15432,
+            Some("us-east-1"),
+            Some("prod-ro"),
+        )
+        .unwrap();
+        assert!(remote.contains(&"AWS-StartPortForwardingSessionToRemoteHost".to_string()));
+        assert!(remote.contains(&"--region".to_string()));
+        assert!(remote.contains(&"us-east-1".to_string()));
+        assert!(remote.contains(&"--profile".to_string()));
+        assert!(remote
+            .iter()
+            .any(|a| a.contains("15432") && a.contains("rds.amazonaws.com")));
+
+        let direct =
+            build_ssm_port_forward_args("i-0123456789abcdef0", None, 5432, 15432, None, None)
+                .unwrap();
+        assert!(direct.contains(&"AWS-StartPortForwardingSession".to_string()));
+        assert!(build_ssm_port_forward_args("  ", None, 5432, 15432, None, None).is_err());
+    }
+
+    #[test]
+    fn iap_tunnel_args_bind_loopback_only() {
+        let args = build_iap_tunnel_args(
+            "pg-bastion-1",
+            5432,
+            25432,
+            Some("us-central1-a"),
+            Some("acme-prod"),
+        )
+        .unwrap();
+        assert_eq!(args[0], "compute");
+        assert_eq!(args[1], "start-iap-tunnel");
+        assert_eq!(args[2], "pg-bastion-1");
+        assert_eq!(args[3], "5432");
+        assert_eq!(args[4], "--local-host-port=127.0.0.1:25432");
+        assert!(args.contains(&"--zone=us-central1-a".to_string()));
+        assert!(args.contains(&"--project=acme-prod".to_string()));
+        assert!(build_iap_tunnel_args("", 5432, 25432, None, None).is_err());
+    }
 }

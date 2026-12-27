@@ -463,3 +463,255 @@ impl CloudPeeringAdapter {
         }
     }
 }
+
+/// Parses a `zrok` share token from `zrok share private` / `zrok share public` stdout/stderr lines.
+/// Recognizes:
+/// - `access your zrok share: zrok access private <token>`
+/// - JSON output `{"token":"<token>"}` or `{"share_token":"<token>"}`
+/// - `share token: <token>` / `token=<token>`
+pub fn parse_zrok_share_token(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            for key in ["share_token", "token", "shrToken"] {
+                if let Some(tok) = v
+                    .get(key)
+                    .and_then(|x| x.as_str())
+                    .filter(|s| is_valid_zrok_token(s))
+                {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    if let Some(idx) = trimmed.find("zrok access private ") {
+        let rest = &trimmed[idx + "zrok access private ".len()..];
+        let tok = rest
+            .split_whitespace()
+            .next()
+            .map(|s| s.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+            .unwrap_or("");
+        if is_valid_zrok_token(tok) {
+            return Some(tok.to_string());
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["share token:", "share_token=", "token="] {
+        if let Some(idx) = lower.find(prefix) {
+            let rest = &trimmed[idx + prefix.len()..];
+            let tok = rest
+                .split_whitespace()
+                .next()
+                .map(|s| s.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+                .unwrap_or("");
+            if is_valid_zrok_token(tok) {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_zrok_token(tok: &str) -> bool {
+    (8..=64).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+// ============================================================================
+// 4. NetBird & Headscale Peer-Identity Webhook Sync
+// ============================================================================
+
+/// Peer entry pushed by a NetBird management webhook or API sync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetBirdPeer {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub user_email: Option<String>,
+}
+
+/// NetBird peer-identity webhook payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetBirdWebhookPayload {
+    #[serde(default = "default_mesh_version")]
+    pub policy_version: u64,
+    pub peers: Vec<NetBirdPeer>,
+}
+
+/// Node entry pushed by a Headscale control-plane webhook or API sync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeadscaleNode {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub forced_tags: Vec<String>,
+    #[serde(default)]
+    pub ip_addresses: Vec<String>,
+}
+
+/// Headscale peer-identity webhook payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeadscaleWebhookPayload {
+    #[serde(default = "default_mesh_version")]
+    pub policy_version: u64,
+    pub nodes: Vec<HeadscaleNode>,
+}
+
+fn default_mesh_version() -> u64 {
+    1
+}
+
+/// Unified NetBird / Headscale mesh peer webhook envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "provider", rename_all = "kebab-case")]
+pub enum MeshPeerWebhook {
+    Netbird(NetBirdWebhookPayload),
+    Headscale(HeadscaleWebhookPayload),
+}
+
+/// Deterministic ACL sync action derived from a NetBird or Headscale peer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshPeerAclDelta {
+    pub provider: String,
+    pub agent_id: String,
+    pub policy_version: u64,
+    pub active: bool,
+    pub role: String,
+    pub allowed_schemas: Vec<String>,
+    pub blocked_tables: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+/// Constant-time HMAC-SHA256 verification for NetBird / Headscale webhook payloads.
+/// Accepts hex digest with optional `sha256=` prefix.
+pub fn verify_mesh_webhook_hmac(secret: &str, raw_body: &[u8], signature_header: &str) -> bool {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use subtle::ConstantTimeEq;
+
+    if secret.trim().is_empty() || signature_header.trim().is_empty() {
+        return false;
+    }
+    let hex_sig = signature_header
+        .trim()
+        .strip_prefix("sha256=")
+        .unwrap_or(signature_header.trim());
+    let Ok(provided) = decode_hex(hex_sig) else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(raw_body);
+    let expected = mac.finalize().into_bytes();
+    expected.as_slice().ct_eq(provided.as_slice()).into()
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>> {
+    ensure!(s.len() & 1 == 0, "odd hex length");
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for chunk in s.as_bytes().chunks(2) {
+        let hi = std::str::from_utf8(chunk).context("utf8")?;
+        out.push(u8::from_str_radix(hi, 16).context("hex")?);
+    }
+    Ok(out)
+}
+
+/// Translates a NetBird or Headscale peer webhook into deterministic `AgentAclPolicy` deltas.
+/// Offline/disconnected peers emit `active: false` so the gateway revokes their active sessions
+/// and removes their policy immediately.
+pub fn translate_mesh_webhook(payload: &MeshPeerWebhook) -> Vec<MeshPeerAclDelta> {
+    match payload {
+        MeshPeerWebhook::Netbird(nb) => nb
+            .peers
+            .iter()
+            .map(|p| {
+                let (role, allowed_schemas, blocked_tables) = map_mesh_tags_to_acl(&p.groups);
+                let principal = p
+                    .user_email
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(p.name.as_str());
+                MeshPeerAclDelta {
+                    provider: "netbird".to_string(),
+                    agent_id: format!("nb:{}", principal.trim()),
+                    policy_version: nb.policy_version.max(1),
+                    active: p.connected,
+                    role,
+                    allowed_schemas,
+                    blocked_tables,
+                    tags: p.groups.clone(),
+                }
+            })
+            .collect(),
+        MeshPeerWebhook::Headscale(hs) => hs
+            .nodes
+            .iter()
+            .map(|n| {
+                let (role, allowed_schemas, blocked_tables) = map_mesh_tags_to_acl(&n.forced_tags);
+                let principal = if !n.user.trim().is_empty() {
+                    format!("{}@{}", n.name.trim(), n.user.trim())
+                } else {
+                    n.name.trim().to_string()
+                };
+                MeshPeerAclDelta {
+                    provider: "headscale".to_string(),
+                    agent_id: format!("hs:{principal}"),
+                    policy_version: hs.policy_version.max(1),
+                    active: n.online,
+                    role,
+                    allowed_schemas,
+                    blocked_tables,
+                    tags: n.forced_tags.clone(),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn map_mesh_tags_to_acl(tags: &[String]) -> (String, Vec<String>, Vec<String>) {
+    let lower: Vec<String> = tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let role = if lower.iter().any(|t| t.contains("backwrite-admin")) {
+        "admin"
+    } else if lower.iter().any(|t| t.contains("backwrite-ops")) {
+        "ops_responder"
+    } else if lower.iter().any(|t| t.contains("backwrite-dev")) {
+        "branch_dev"
+    } else {
+        "read_only_analyst"
+    };
+
+    let mut allowed_schemas = Vec::new();
+    let mut blocked_tables = vec!["auth.*".to_string(), "secrets.*".to_string()];
+    for t in &lower {
+        if let Some(schema) = t
+            .strip_prefix("schema:")
+            .or_else(|| t.strip_prefix("tag:schema-"))
+        {
+            if !schema.is_empty() {
+                allowed_schemas.push(schema.to_string());
+            }
+        }
+        if let Some(tbl) = t
+            .strip_prefix("deny-table:")
+            .or_else(|| t.strip_prefix("tag:deny-"))
+        {
+            if !tbl.is_empty() {
+                blocked_tables.push(tbl.to_string());
+            }
+        }
+    }
+    (role.to_string(), allowed_schemas, blocked_tables)
+}
