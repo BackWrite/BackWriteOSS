@@ -6,13 +6,21 @@
 
 pub mod clickhouse;
 pub mod conn_tracker;
+pub mod dynamodb;
 pub mod embedded;
+pub mod firestore;
 pub mod mariadb;
 pub mod mongo;
+pub mod mssql;
 pub mod mysql;
+pub mod oracle;
+pub mod parity;
 pub mod postgres;
 pub mod resp;
+pub mod search_vector;
+pub mod tier3_engines;
 pub mod upstream;
+pub mod warehouse;
 
 use crate::ast_guard::{parse_and_guard_sql, rewrite_sql, ParsedSql, RewrittenSql, SqlDialect};
 use crate::audit::{AuditLogger, AuditQueryInput, GatewayTraceEvent, TraceStage};

@@ -11,6 +11,7 @@
 pub mod capture;
 pub mod config;
 pub mod error;
+pub mod projections;
 pub mod publisher;
 pub mod scrub;
 pub mod store;

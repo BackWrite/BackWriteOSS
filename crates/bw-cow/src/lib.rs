@@ -18,6 +18,7 @@ mod operation;
 pub mod pitr;
 pub mod pitr_exec;
 pub mod policy;
+pub mod providers;
 pub mod quiesce;
 pub mod reconstruct;
 mod reset;
