@@ -86,6 +86,12 @@ enum Commands {
         #[command(subcommand)]
         action: connect_cmd::EnginesCommands,
     },
+    /// Slow-query fingerprinter and N+1 loop detector (`bw perf`).
+    Perf(connect_cmd::PerfArgs),
+    /// Financial ledger invariant & reconciliation verifier (`bw verify`).
+    Verify(connect_cmd::VerifyLedgerArgs),
+    /// Generate throttled primary-key-chunked backfill SQL batches (`bw backfill`).
+    Backfill(connect_cmd::BackfillArgs),
     /// Create, verify and restore zstd backups.
     Backup {
         #[command(subcommand)]
@@ -499,6 +505,9 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::LintLocks(args) => connect_cmd::run_lint_locks(args, cli.json)?,
         Commands::Seed(args) => connect_cmd::run_seed(args)?,
         Commands::Engines { action } => connect_cmd::run_engines(action, cli.json)?,
+        Commands::Perf(args) => connect_cmd::run_perf(args, cli.json)?,
+        Commands::Verify(args) => connect_cmd::run_verify_ledger(args, cli.json)?,
+        Commands::Backfill(args) => connect_cmd::run_backfill(args, cli.json)?,
         Commands::Trust { action } => trust_cmd::run(action)?,
         Commands::Engine { action } => match action {
             EngineCommands::Catalog { engine } => {

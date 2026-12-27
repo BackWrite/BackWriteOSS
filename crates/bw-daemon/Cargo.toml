@@ -24,6 +24,7 @@ bw-engine = { path = "../bw-engine" }
 bw-gateway = { path = "../bw-gateway" }
 bw-git = { path = "../bw-git" }
 bw-harnesses = { path = "../bw-harnesses" }
+bw-migrate = { path = "../bw-migrate" }
 bw-multiplayer = { path = "../bw-multiplayer" }
 chrono.workspace = true
 futures.workspace = true

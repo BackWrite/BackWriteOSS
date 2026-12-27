@@ -23,6 +23,25 @@ test("MCP Streamable HTTP serves /health, OAuth 2.1 PKCE metadata, and POST /mcp
     assert.ok(initResp.headers.get("mcp-session-id"));
     const initJson = await initResp.json();
     assert.equal(initJson.result.protocolVersion, "2025-03-26");
+
+    const listJson = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    }).then((r) => r.json());
+    const names = new Set(listJson.result.tools.map((t) => t.name));
+    for (const expected of [
+      "gateway_list_approvals",
+      "gateway_risk_report",
+      "gateway_audit_verify",
+      "gateway_list_engines",
+      "dba_explain_analyze",
+      "dba_lint_migration_locks",
+      "dba_schema_discover",
+      "dba_verify_ledger",
+    ]) {
+      assert.ok(names.has(expected), `missing MCP tool: ${expected}`);
+    }
   } finally {
     server.close();
   }

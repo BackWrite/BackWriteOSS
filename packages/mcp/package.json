@@ -1,7 +1,7 @@
 {
   "name": "@backwrite/mcp",
-  "version": "0.4.0",
-  "description": "Backwrite Model Context Protocol (MCP) server exposing 58 tools for CoW database branching, Agents & MCP control plane, snapshots, external import, Prod Reconstruct, and multiplayer agent coordination.",
+  "version": "0.5.0",
+  "description": "Backwrite Model Context Protocol (MCP) server (stdio + Streamable HTTP + OAuth 2.1 PKCE) exposing 66 tools for CoW branching, HITL approvals, Observe risk reports, EXPLAIN analysis, zero-downtime lock linting, hyperscale schema discovery, and ledger verification.",
   "license": "Apache-2.0",
   "type": "module",
   "bin": {

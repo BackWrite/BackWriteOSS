@@ -952,6 +952,31 @@ fn routes() -> Router<DaemonState> {
             "/v1/gateway/approvals/{id}/reject",
             post(gateway_routes::reject_hitl_request),
         )
+        .route(
+            "/v1/gateway/audit/risk-report",
+            get(gateway_routes::audit_risk_report),
+        )
+        .route(
+            "/v1/gateway/audit/verify",
+            get(gateway_routes::audit_verify_chain),
+        )
+        .route("/v1/gateway/dba/explain", post(gateway_routes::dba_explain))
+        .route(
+            "/v1/gateway/dba/lint-locks",
+            post(gateway_routes::dba_lint_locks),
+        )
+        .route(
+            "/v1/gateway/dba/schema-discover",
+            post(gateway_routes::dba_schema_discover),
+        )
+        .route(
+            "/v1/gateway/dba/verify-ledger",
+            post(gateway_routes::dba_verify_ledger),
+        )
+        .route(
+            "/v1/gateway/engines",
+            get(gateway_routes::list_advanced_engines),
+        )
         .route("/v1/audit/ws", get(gateway_routes::ws_audit_traces))
         .route(
             "/v1/changes/pending",

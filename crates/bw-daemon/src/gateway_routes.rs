@@ -1151,6 +1151,141 @@ pub(crate) async fn reject_hitl_request(
     Ok(Json(serde_json::json!({ "resolution": res, "rejected_by": actor })))
 }
 
+/// `GET /v1/gateway/audit/risk-report` — generates an Observe-mode risk report from audit history.
+pub(crate) async fn audit_risk_report(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let gw = state.gateway()?;
+    let report = gw.pipeline().audit.generate_risk_report()?;
+    Ok(Json(serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?))
+}
+
+/// `GET /v1/gateway/audit/verify` — verifies the cryptographic SHA-256 + Ed25519 audit hash chain.
+pub(crate) async fn audit_verify_chain(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let gw = state.gateway()?;
+    let report = gw.pipeline().audit.verify_chain()?;
+    Ok(Json(serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DbaExplainPayload {
+    #[serde(default = "default_pg_engine")]
+    pub engine: String,
+    pub plan: String,
+}
+
+fn default_pg_engine() -> String {
+    "postgres".into()
+}
+
+/// `POST /v1/gateway/dba/explain` — analyzes an EXPLAIN JSON/text plan for blast-radius & rewrites.
+pub(crate) async fn dba_explain(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<DbaExplainPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let engine = match payload.engine.trim().to_ascii_lowercase().as_str() {
+        "mysql" | "mariadb" => bw_migrate::explain::ExplainEngine::Mysql,
+        "clickhouse" => bw_migrate::explain::ExplainEngine::Clickhouse,
+        "duckdb" => bw_migrate::explain::ExplainEngine::Duckdb,
+        "mongodb" | "mongo" => bw_migrate::explain::ExplainEngine::Mongodb,
+        "bigquery" | "bq" => bw_migrate::explain::ExplainEngine::BigQuery,
+        _ => bw_migrate::explain::ExplainEngine::Postgres,
+    };
+    let analysis = bw_migrate::explain::analyze_explain(engine, &payload.plan);
+    Ok(Json(serde_json::to_value(analysis).map_err(|e| ApiError::Internal(e.to_string()))?))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DbaLintLocksPayload {
+    pub sql: String,
+    #[serde(default)]
+    pub emit_down: bool,
+}
+
+/// `POST /v1/gateway/dba/lint-locks` — AST-backed zero-downtime migration lock linter.
+pub(crate) async fn dba_lint_locks(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<DbaLintLocksPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let findings = bw_migrate::lock_linter::lint_migration_locks(&payload.sql);
+    let down = payload
+        .emit_down
+        .then(|| bw_migrate::lock_linter::generate_down_migration(&payload.sql));
+    Ok(Json(serde_json::json!({
+        "findings": findings,
+        "down_migration": down,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DbaSchemaDiscoverPayload {
+    pub tables: Vec<bw_migrate::schema_ops::TableSchema>,
+    pub query: String,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+}
+
+fn default_top_k() -> usize {
+    10
+}
+
+/// `POST /v1/gateway/dba/schema-discover` — top-K progressive schema discovery + shard folding.
+pub(crate) async fn dba_schema_discover(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<DbaSchemaDiscoverPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let relevant = bw_migrate::hyperscale::discover_relevant_tables(
+        &payload.tables,
+        &payload.query,
+        payload.top_k.clamp(1, 50),
+    );
+    let names: Vec<String> = payload.tables.iter().map(|t| t.name.clone()).collect();
+    let folded = bw_migrate::hyperscale::fold_sharded_tables(&names);
+    Ok(Json(serde_json::json!({
+        "relevant_tables": relevant,
+        "folded_patterns": folded,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DbaVerifyLedgerPayload {
+    pub entries: Vec<bw_migrate::perf_verify::LedgerEntry>,
+}
+
+/// `POST /v1/gateway/dba/verify-ledger` — checks double-entry ledger balance & idempotency invariants.
+pub(crate) async fn dba_verify_ledger(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<DbaVerifyLedgerPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let report = bw_migrate::perf_verify::verify_ledger_invariants(&payload.entries);
+    Ok(Json(serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?))
+}
+
+/// `GET /v1/gateway/engines` — lists all engines in `AdvancedEngineRegistry` with honest `proxy_status`.
+pub(crate) async fn list_advanced_engines(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let reg = bw_gateway::engines::AdvancedEngineRegistry::with_all_builtins();
+    let engines = reg.list_engines(None, None);
+    Ok(Json(serde_json::json!({ "engines": engines, "count": engines.len() })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

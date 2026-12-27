@@ -534,13 +534,13 @@ pub fn run_engines(action: EnginesCommands, json: bool) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else {
                 println!(
-                    "{:<15} {:<24} {:<22} {:<6} {:?}",
-                    "SLUG", "ENGINE", "PROTOCOL", "PORT", "TIER"
+                    "{:<15} {:<24} {:<22} {:<6} {:<16} {:?}",
+                    "SLUG", "ENGINE", "PROTOCOL", "PORT", "PROXY_STATUS", "TIER"
                 );
                 for d in &list {
                     println!(
-                        "{:<15} {:<24} {:<22} {:<6} {:?}",
-                        d.slug, d.display_name, d.protocol, d.default_port, d.tier
+                        "{:<15} {:<24} {:<22} {:<6} {:<16?} {:?}",
+                        d.slug, d.display_name, d.protocol, d.default_port, d.proxy_status, d.tier
                     );
                 }
                 println!("\nTotal registered engines: {}", list.len());
@@ -598,6 +598,97 @@ pub fn run_engines(action: EnginesCommands, json: bool) -> Result<()> {
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Detect N+1 query loops from a newline-delimited SQL log (`bw perf`).
+#[derive(Debug, Args)]
+pub struct PerfArgs {
+    /// File containing one SQL query per line.
+    pub queries_file: PathBuf,
+    /// Minimum repeated executions of a normalized shape to flag as N+1.
+    #[arg(long, default_value_t = 5)]
+    pub threshold: usize,
+}
+
+pub fn run_perf(args: PerfArgs, json: bool) -> Result<()> {
+    let raw = std::fs::read_to_string(&args.queries_file).context("read queries file")?;
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let alerts = bw_migrate::perf_verify::detect_n_plus_one(&lines, args.threshold);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&alerts)?);
+    } else if alerts.is_empty() {
+        println!("No N+1 query loops detected across {} queries.", lines.len());
+    } else {
+        for a in &alerts {
+            println!("N+1 ALERT ({}x): {}", a.executions, a.fingerprint);
+            println!("  recommendation: {}", a.recommendation);
+        }
+    }
+    Ok(())
+}
+
+/// Verify financial ledger invariants from a JSON array of LedgerEntry objects (`bw verify`).
+#[derive(Debug, Args)]
+pub struct VerifyLedgerArgs {
+    /// Path to JSON file containing `LedgerEntry[]`.
+    pub ledger_json: PathBuf,
+}
+
+pub fn run_verify_ledger(args: VerifyLedgerArgs, json: bool) -> Result<()> {
+    let raw = std::fs::read_to_string(&args.ledger_json).context("read ledger JSON")?;
+    let entries: Vec<bw_migrate::perf_verify::LedgerEntry> =
+        serde_json::from_str(&raw).context("parse LedgerEntry[] JSON")?;
+    let report = bw_migrate::perf_verify::verify_ledger_invariants(&entries);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.passed {
+        println!(
+            "PASSED: balanced ledger (debits={} == credits={}) with 0 violations.",
+            report.total_debits, report.total_credits
+        );
+    } else {
+        println!("FAILED: {} ledger invariant violation(s):", report.violations.len());
+        for v in &report.violations {
+            println!("  - {v}");
+        }
+    }
+    Ok(())
+}
+
+/// Plan throttled primary-key-chunked backfill SQL batches (`bw backfill`).
+#[derive(Debug, Args)]
+pub struct BackfillArgs {
+    #[arg(long)]
+    pub table: String,
+    #[arg(long, default_value = "id")]
+    pub pk_col: String,
+    #[arg(long)]
+    pub set_clause: String,
+    #[arg(long)]
+    pub min_id: u64,
+    #[arg(long)]
+    pub max_id: u64,
+    #[arg(long, default_value_t = 1000)]
+    pub batch_size: u64,
+}
+
+pub fn run_backfill(args: BackfillArgs, json: bool) -> Result<()> {
+    let batches = bw_migrate::perf_verify::plan_batched_backfill(
+        &args.table,
+        &args.pk_col,
+        &args.set_clause,
+        args.min_id,
+        args.max_id,
+        args.batch_size,
+    );
+    if json {
+        println!("{}", serde_json::to_string_pretty(&batches)?);
+    } else {
+        for b in &batches {
+            println!("{b}");
         }
     }
     Ok(())

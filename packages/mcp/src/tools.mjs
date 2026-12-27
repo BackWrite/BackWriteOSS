@@ -1076,6 +1076,22 @@ export async function dispatchToolCall(name, args = {}, config = {}) {
       const taskId = encodeURIComponent(requireString(args, "task_id"));
       return daemonFetch(cfg, "POST", `/v1/mcp/agents/tasks/${taskId}/done`, {});
     }
+    case "gateway_list_approvals":
+      return daemonFetch(daemonUrl, "GET", "/v1/gateway/approvals", null, authToken);
+    case "gateway_risk_report":
+      return daemonFetch(daemonUrl, "GET", "/v1/gateway/audit/risk-report", null, authToken);
+    case "gateway_audit_verify":
+      return daemonFetch(daemonUrl, "GET", "/v1/gateway/audit/verify", null, authToken);
+    case "gateway_list_engines":
+      return daemonFetch(daemonUrl, "GET", "/v1/gateway/engines", null, authToken);
+    case "dba_explain_analyze":
+      return daemonFetch(daemonUrl, "POST", "/v1/gateway/dba/explain", args, authToken);
+    case "dba_lint_migration_locks":
+      return daemonFetch(daemonUrl, "POST", "/v1/gateway/dba/lint-locks", args, authToken);
+    case "dba_schema_discover":
+      return daemonFetch(daemonUrl, "POST", "/v1/gateway/dba/schema-discover", args, authToken);
+    case "dba_verify_ledger":
+      return daemonFetch(daemonUrl, "POST", "/v1/gateway/dba/verify-ledger", args, authToken);
     default:
       throw new Error(`unknown_tool: '${name}'`);
   }
@@ -1093,5 +1109,13 @@ MCP_TOOLS.push(
   {name:"agent_list_tasks",description:"List tasks and multi-agent chain steps assigned to this scoped agent.",inputSchema:{type:"object",properties:{}}},
   {name:"agent_get_checklist",description:"Return required and optional checklist items and verification modes for a task.",inputSchema:{type:"object",required:["task_id"],properties:{task_id:{type:"string"}}}},
   {name:"agent_check_todo",description:"Mark a checklist item complete with evidence (snapshot ID, query output, or diff). Human sign-off items cannot be self-checked.",inputSchema:{type:"object",required:["task_id","item_id"],properties:{task_id:{type:"string"},item_id:{type:"string"},checked:{type:"boolean"},evidence:{type:"string"}}}},
-  {name:"agent_mark_task_done",description:"Hard gate: mark a task complete only when all required checklist items and branch safety controls pass; otherwise returns exact missing items.",inputSchema:{type:"object",required:["task_id"],properties:{task_id:{type:"string"}}}}
+  {name:"agent_mark_task_done",description:"Hard gate: mark a task complete only when all required checklist items and branch safety controls pass; otherwise returns exact missing items.",inputSchema:{type:"object",required:["task_id"],properties:{task_id:{type:"string"}}}},
+  {name:"gateway_list_approvals",description:"List pending and resolved human-in-the-loop (HITL) migration/write approval requests.",inputSchema:{type:"object",properties:{}}},
+  {name:"gateway_risk_report",description:"Fetch the Observe-mode risk report summarizing what would have been blocked or masked across agents.",inputSchema:{type:"object",properties:{}}},
+  {name:"gateway_audit_verify",description:"Verify the tamper-evident SHA-256 + Ed25519 hash chain across gateway_audit entries.",inputSchema:{type:"object",properties:{}}},
+  {name:"gateway_list_engines",description:"List all engines registered in AdvancedEngineRegistry with their honest proxy_status (live-wire-proxy, beta-listener, guardrail-only) and capabilities.",inputSchema:{type:"object",properties:{}}},
+  {name:"dba_explain_analyze",description:"Analyze an EXPLAIN JSON/text plan (PostgreSQL, MySQL, MongoDB, ClickHouse, DuckDB, BigQuery) for blast-radius score and rewrite suggestions.",inputSchema:{type:"object",required:["plan"],properties:{engine:{type:"string"},plan:{type:"string"}}}},
+  {name:"dba_lint_migration_locks",description:"AST-backed zero-downtime migration lock linter detecting blocking DDL and generating lock-safe rewrites + inverse down-migrations.",inputSchema:{type:"object",required:["sql"],properties:{sql:{type:"string"},emit_down:{type:"boolean"}}}},
+  {name:"dba_schema_discover",description:"Progressive top-K schema discovery + shard/partition folding so agents inspect 10,000+ table schemas without overflowing context.",inputSchema:{type:"object",required:["tables","query"],properties:{tables:{type:"array"},query:{type:"string"},top_k:{type:"integer"}}}},
+  {name:"dba_verify_ledger",description:"Verify financial ledger invariants (debits == credits, zero negative balances, zero duplicate idempotency keys).",inputSchema:{type:"object",required:["entries"],properties:{entries:{type:"array"}}}}
 );
