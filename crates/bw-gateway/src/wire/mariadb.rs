@@ -7,7 +7,6 @@
 use crate::ast_guard::SqlDialect;
 use crate::auth::SessionContext;
 use crate::error::{GatewayError, GatewayResult};
-use crate::wire::mysql::serve_mysql_listener;
 use crate::wire::{GatewayPipeline, ProxyRoute, WireProxy};
 use async_trait::async_trait;
 use std::net::SocketAddr;
@@ -68,12 +67,28 @@ pub async fn serve_mariadb_listener(
     default_session: SessionContext,
     shutdown_rx: watch::Receiver<bool>,
 ) -> GatewayResult<()> {
-    serve_mysql_listener(
+    serve_mariadb_listener_tls(listener, pipeline, route, default_session, None, shutdown_rx).await
+}
+
+/// Accepts and proxies MariaDB connections with optional TLS 1.3 / mTLS termination.
+///
+/// # Errors
+/// Returns [`GatewayError::Io`] on fatal listener failure.
+pub async fn serve_mariadb_listener_tls(
+    listener: TcpListener,
+    pipeline: GatewayPipeline,
+    route: ProxyRoute,
+    default_session: SessionContext,
+    tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> GatewayResult<()> {
+    crate::wire::mysql::serve_mysql_listener_tls(
         listener,
         pipeline,
         route,
         default_session,
         SqlDialect::Mariadb,
+        tls_config,
         shutdown_rx,
     )
     .await

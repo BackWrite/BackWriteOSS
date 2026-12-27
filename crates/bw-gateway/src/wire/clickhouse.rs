@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 /// Standalone ClickHouse HTTP/JSON wire proxy implementing [`WireProxy`].
@@ -190,6 +190,15 @@ where
         return Ok(());
     }
 
+    if let Err(err) = reject_clickhouse_settings_override(&raw_sql) {
+        let resp = http_response(403, "text/plain", &scrub_error_message(&err.to_string()));
+        client
+            .write_all(resp.as_bytes())
+            .await
+            .map_err(|e| GatewayError::io("write ch settings deny", e))?;
+        return Ok(());
+    }
+
     let schema_map = pipeline.get_branch_schema(&route.branch_id);
     let prep = match pipeline.prepare_sql(
         &session,
@@ -215,14 +224,25 @@ where
         }
     };
 
-    // Inject runaway-scan and memory-per-query guardrails as ClickHouse HTTP query settings.
-    let max_read_rows = pipeline.config.guardrails.block_seq_scan_over_rows;
-    let upstream_path = format!(
-        "/?max_rows_to_read={max_read_rows}&max_memory_usage=268435456&result_overflow_mode=break"
+    // Clamp client-supplied ClickHouse URL params & enforce timeout_overflow_mode=throw.
+    let max_read_rows = pipeline.config.guardrails.block_seq_scan_over_rows.max(1);
+    let max_result_rows = pipeline.config.guardrails.max_rows.max(1);
+    let max_exec_sec = pipeline
+        .config
+        .guardrails
+        .statement_timeout_ms
+        .div_ceil(1000)
+        .max(1);
+    let upstream_path = build_clamped_clickhouse_query_path(
+        &path_and_query,
+        max_read_rows,
+        max_result_rows,
+        max_exec_sec,
+        268_435_456,
     );
-    let mut upstream = TcpStream::connect(route.upstream_addr)
-        .await
-        .map_err(|e| GatewayError::io("connect upstream clickhouse", e))?;
+    let mut upstream =
+        crate::wire::upstream::connect_upstream(route.upstream_addr, &pipeline.config.gateway)
+            .await?;
     let fwd_sql_text = if prep.rewritten.sql.to_ascii_uppercase().contains("FORMAT ") {
         prep.rewritten.sql.clone()
     } else {
@@ -246,7 +266,22 @@ where
         .await
         .map_err(|e| GatewayError::io("flush ch upstream", e))?;
 
-    let raw_resp = read_http_message(&mut upstream, max_pkt, timeout).await?;
+    let mut tracked_conn = pipeline.conn_tracker.register(
+        &session.agent_id,
+        session.token_id.clone(),
+        &route.branch_id,
+        route.engine,
+        None,
+    );
+    let raw_resp = tokio::select! {
+        _ = tracked_conn.wait_killed() => {
+            let _ = upstream.shutdown().await;
+            let resp = http_response(403, "text/plain", "ClickHouse stream terminated by Backwrite kill-switch");
+            let _ = client.write_all(resp.as_bytes()).await;
+            return Err(GatewayError::AuthFailed("clickhouse stream terminated by active kill-switch".into()));
+        }
+        res = read_http_message(&mut upstream, max_pkt, timeout) => res?,
+    };
     let (status_code, resp_body) = split_http_response(&raw_resp);
 
     let rules = pipeline
@@ -398,6 +433,14 @@ fn mask_json_row(
                     }
                 }
             }
+        } else if let Some(raw) = val.as_str() {
+            let dlp = crate::dlp::redact_content_dlp(raw);
+            if !dlp.findings.is_empty() {
+                *val = serde_json::Value::String(dlp.redacted);
+                if !masked_cols.contains(col) {
+                    masked_cols.push(col.clone());
+                }
+            }
         }
     }
     for k in to_remove {
@@ -522,4 +565,106 @@ fn http_response(status: u16, content_type: &str, body: &str) -> String {
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+/// Parses client-supplied ClickHouse URL query parameters and **clamps** all resource/timeout
+/// settings to `1..=policy_cap` (preventing `?max_execution_time=0` or `?max_execution_time=999999`),
+/// forcing `timeout_overflow_mode=throw` so ClickHouse never silently returns truncated rows.
+pub fn build_clamped_clickhouse_query_path(
+    client_path_and_query: &str,
+    max_rows_to_read: u64,
+    max_result_rows: u64,
+    max_exec_sec: u64,
+    max_memory_bytes: u64,
+) -> String {
+    let mut eff_rows_to_read = max_rows_to_read.max(1);
+    let mut eff_result_rows = max_result_rows.max(1);
+    let mut eff_exec_sec = max_exec_sec.max(1);
+    let mut eff_memory = max_memory_bytes.max(1);
+    let mut passthrough: Vec<String> = Vec::new();
+
+    if let Some((_, query)) = client_path_and_query.split_once('?') {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            match k.to_ascii_lowercase().as_str() {
+                "max_execution_time" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        if n > 0 && n < eff_exec_sec {
+                            eff_exec_sec = n;
+                        }
+                    }
+                }
+                "max_rows_to_read" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        if n > 0 && n < eff_rows_to_read {
+                            eff_rows_to_read = n;
+                        }
+                    }
+                }
+                "max_result_rows" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        if n > 0 && n < eff_result_rows {
+                            eff_result_rows = n;
+                        }
+                    }
+                }
+                "max_memory_usage" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        if n > 0 && n < eff_memory {
+                            eff_memory = n;
+                        }
+                    }
+                }
+                // Strip client overrides of overflow modes and raw `query=` (sent in POST body)
+                "timeout_overflow_mode" | "result_overflow_mode" | "read_overflow_mode"
+                | "query" => {}
+                _ => passthrough.push(pair.to_string()),
+            }
+        }
+    }
+
+    let mut params = vec![
+        format!("max_rows_to_read={eff_rows_to_read}"),
+        format!("max_result_rows={eff_result_rows}"),
+        format!("max_execution_time={eff_exec_sec}"),
+        format!("max_memory_usage={eff_memory}"),
+        "timeout_overflow_mode=throw".to_string(),
+        "result_overflow_mode=throw".to_string(),
+    ];
+    params.extend(passthrough);
+    format!("/?{}", params.join("&"))
+}
+
+/// Rejects ClickHouse inline `SETTINGS` clauses that attempt to disable or weaken
+/// execution timeouts, row caps, memory caps, or overflow modes inside the SQL body.
+///
+/// # Errors
+/// Returns [`GatewayError::SqlGuardrailRejected`] when a dangerous `SETTINGS` override is found.
+pub fn reject_clickhouse_settings_override(sql: &str) -> GatewayResult<()> {
+    let code_only = crate::control::catchers::mask_sql_string_literals(sql);
+    let lower = code_only.to_ascii_lowercase();
+    if !lower.contains("settings") {
+        return Ok(());
+    }
+    for forbidden in [
+        "max_execution_time",
+        "max_rows_to_read",
+        "max_result_rows",
+        "max_memory_usage",
+        "timeout_overflow_mode",
+        "result_overflow_mode",
+        "read_overflow_mode",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(GatewayError::SqlGuardrailRejected(format!(
+                "ClickHouse inline SETTINGS override of '{forbidden}' is blocked by Backwrite policy"
+            )));
+        }
+    }
+    Ok(())
 }

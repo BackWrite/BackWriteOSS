@@ -1,0 +1,34 @@
+[package]
+name = "bw-gateway-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bson = "2.15"
+bw-gateway = { path = "../crates/bw-gateway" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "fuzz_sql_control"
+path = "fuzz_targets/fuzz_sql_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bson_scanner"
+path = "fuzz_targets/fuzz_bson_scanner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_content_dlp"
+path = "fuzz_targets/fuzz_content_dlp.rs"
+test = false
+doc = false
+bench = false

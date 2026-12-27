@@ -165,6 +165,27 @@ pub struct PolicyRuleSet {
     pub allowed_environments: Vec<TargetEnvironment>,
     /// Allowed Layer 2 database/schema actions.
     pub allowed_db_actions: Vec<DbSchemaAction>,
+    /// Optional schema allowlist (when non-empty, only listed schemas are permitted).
+    #[serde(default)]
+    pub allowed_schemas: Vec<String>,
+    /// Schema denylist (always blocked even if in `allowed_schemas`, e.g., `"auth"`, `"pg_catalog"`).
+    #[serde(default)]
+    pub denied_schemas: Vec<String>,
+    /// Optional table allowlist (when non-empty, only listed tables/views are permitted).
+    #[serde(default)]
+    pub allowed_tables: Vec<String>,
+    /// Table denylist (always blocked, e.g., `"kyc_documents"`, `"secrets"`, `"auth.users"`).
+    #[serde(default)]
+    pub blocked_tables: Vec<String>,
+    /// Optional NoSQL collection allowlist (e.g., MongoDB / Firestore collections).
+    #[serde(default)]
+    pub allowed_collections: Vec<String>,
+    /// NoSQL collection denylist (always blocked).
+    #[serde(default)]
+    pub blocked_collections: Vec<String>,
+    /// Explicitly blocked column/field names (always rejected if projected or mutated).
+    #[serde(default)]
+    pub blocked_columns: Vec<String>,
     /// Allowed Layer 3 table DML/DDL actions.
     pub allowed_table_actions: Vec<TableAction>,
     /// Actions that trigger `REQUIRE_APPROVAL` instead of immediate allow/deny.
@@ -219,6 +240,13 @@ impl PolicyRuleSet {
                         DbSchemaAction::DbConnect,
                         DbSchemaAction::SchemaUsage,
                     ],
+                    allowed_schemas: vec![],
+                    denied_schemas: vec![],
+                    allowed_tables: vec![],
+                    blocked_tables: vec![],
+                    allowed_collections: vec![],
+                    blocked_collections: vec![],
+                    blocked_columns: vec![],
                     allowed_table_actions: vec![TableAction::Select],
                     approval_required_actions: vec![],
                     column_policies: default_pii,
@@ -250,6 +278,13 @@ impl PolicyRuleSet {
                         DbSchemaAction::SchemaUsage,
                         DbSchemaAction::SchemaCreate,
                     ],
+                    allowed_schemas: vec![],
+                    denied_schemas: vec![],
+                    allowed_tables: vec![],
+                    blocked_tables: vec![],
+                    allowed_collections: vec![],
+                    blocked_collections: vec![],
+                    blocked_columns: vec![],
                     allowed_table_actions: vec![
                         TableAction::Select,
                         TableAction::Insert,
@@ -278,6 +313,31 @@ impl PolicyRuleSet {
                     allow_vector_search: true,
                 }
             }
+            GatewayRole::MigrationProposer => {
+                let mut rules = Self::for_oss_role(GatewayRole::BranchDev);
+                rules.name = "oss-migration-proposer".to_string();
+                rules.dry_run_writes = true;
+                rules.allowed_table_actions = vec![
+                    TableAction::Select,
+                    TableAction::Create,
+                    TableAction::AlterAddCol,
+                    TableAction::IndexCreate,
+                ];
+                rules.approval_required_actions = vec![
+                    TableAction::AlterDropCol,
+                    TableAction::Drop,
+                    TableAction::Truncate,
+                    TableAction::IndexDrop,
+                ];
+                rules
+            }
+            GatewayRole::OpsResponder => {
+                let mut rules = Self::for_oss_role(GatewayRole::ReadOnlyAnalyst);
+                rules.name = "oss-ops-responder".to_string();
+                rules.max_rows = 500;
+                rules.allow_cdc_read = true;
+                rules
+            }
             GatewayRole::Admin => Self {
                 name: "oss-admin".to_string(),
                 allowed_environments: vec![
@@ -294,6 +354,13 @@ impl PolicyRuleSet {
                     DbSchemaAction::SchemaAlter,
                     DbSchemaAction::SchemaDrop,
                 ],
+                allowed_schemas: vec![],
+                denied_schemas: vec![],
+                allowed_tables: vec![],
+                blocked_tables: vec![],
+                allowed_collections: vec![],
+                blocked_collections: vec![],
+                blocked_columns: vec![],
                 allowed_table_actions: vec![
                     TableAction::Select,
                     TableAction::Insert,
@@ -482,6 +549,8 @@ pub trait PolicyEvaluator: Send + Sync {
 #[derive(Clone, Default)]
 pub struct GatewayPolicyEngine {
     doc: Arc<RwLock<PolicyDocument>>,
+    acl_store: crate::acl::CompiledAclStore,
+    require_synced_acl: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for GatewayPolicyEngine {
@@ -504,7 +573,20 @@ impl GatewayPolicyEngine {
         doc.validate()?;
         Ok(Self {
             doc: Arc::new(RwLock::new(doc)),
+            acl_store: crate::acl::CompiledAclStore::default(),
+            require_synced_acl: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// Enables or disables fail-closed mode when an `agent_id` has no synced [`crate::acl::AgentAclPolicy`].
+    pub fn set_require_synced_acl(&self, enabled: bool) {
+        self.require_synced_acl
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns agent IDs whose compiled ACL policy has exceeded `ttl_sec` since last sync.
+    pub fn stale_acl_agents(&self, ttl_sec: i64) -> Vec<String> {
+        self.acl_store.stale_agents(ttl_sec)
     }
 
     /// Hot-reloads the active policy document atomically from a JSON/YAML file.
@@ -545,7 +627,34 @@ impl GatewayPolicyEngine {
             .doc
             .write()
             .map_err(|_| GatewayError::InvalidConfig("policy lock poisoned".to_string()))?;
-        Ok(guard.agents.remove(agent_id).is_some())
+        let removed_doc = guard.agents.remove(agent_id).is_some();
+        let removed_acl = self.acl_store.remove(agent_id);
+        Ok(removed_doc || removed_acl)
+    }
+
+    /// Atomically compiles, validates, and swaps a pre-compiled [`crate::acl::AgentAclPolicy`]
+    /// with monotonic `policy_version` protection (`stale` updates are rejected).
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::InvalidConfig`] if any glob pattern is malformed or version is stale.
+    pub fn upsert_agent_acl(
+        &self,
+        policy: crate::acl::AgentAclPolicy,
+    ) -> GatewayResult<std::sync::Arc<crate::acl::CompiledAgentPolicy>> {
+        self.acl_store.upsert(policy)
+    }
+
+    /// Removes the compiled [`crate::acl::AgentAclPolicy`] for `agent_id`.
+    pub fn remove_agent_acl(&self, agent_id: &str) -> bool {
+        self.acl_store.remove(agent_id)
+    }
+
+    /// Returns the currently active compiled [`crate::acl::CompiledAgentPolicy`] for `agent_id`.
+    pub fn get_agent_acl(
+        &self,
+        agent_id: &str,
+    ) -> Option<std::sync::Arc<crate::acl::CompiledAgentPolicy>> {
+        self.acl_store.get(agent_id)
     }
 
     /// Returns a snapshot clone of the active [`PolicyDocument`].
@@ -606,6 +715,79 @@ impl PolicyEvaluator for GatewayPolicyEngine {
             }
         }
 
+        // Enforce schema, table, and collection allowlists / denylists.
+        if let Some((layer, reason)) = enforce_object_acls(&rules, &req.tables, &req.columns) {
+            return deny(layer, reason);
+        }
+
+        // Enforce pre-compiled lock-free AgentAclPolicy (action-scoped tables & collections,
+        // allowed_columns default-deny, nested path globs, SELECT * guard, Observe/Enforce).
+        let mut acl_requires_masking = false;
+        if let Some(compiled_acl) = self.acl_store.get(&req.agent_id) {
+            let op_kind = match req.table_action {
+                Some(
+                    TableAction::Create
+                    | TableAction::AlterAddCol
+                    | TableAction::AlterDropCol
+                    | TableAction::Drop
+                    | TableAction::Truncate
+                    | TableAction::IndexCreate
+                    | TableAction::IndexDrop,
+                ) => crate::acl::AclOpKind::Ddl,
+                _ if req.is_write => crate::acl::AclOpKind::Write,
+                _ => crate::acl::AclOpKind::Read,
+            };
+            let has_select_star = req.columns.is_empty()
+                && !req.is_write
+                && matches!(req.table_action, Some(TableAction::Select));
+            let eval_targets: &[bool] = if compiled_acl.has_collection_rules() {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &is_collection in eval_targets {
+                let acl_dec = compiled_acl.evaluate(&crate::acl::AclEvalRequest {
+                    op: op_kind,
+                    objects: req.tables.clone(),
+                    columns: req.columns.clone(),
+                    has_select_star,
+                    is_collection,
+                });
+                match acl_dec.action {
+                    crate::acl::AclAction::Deny => {
+                        return deny(
+                            "agent_acl",
+                            format!("[{}] {}", acl_dec.rule_id, acl_dec.reason),
+                        );
+                    }
+                    crate::acl::AclAction::ObserveOnly => {
+                        tracing::warn!(
+                            agent_id = %req.agent_id,
+                            rule_id = acl_dec.rule_id,
+                            matched_pattern = ?acl_dec.matched_pattern,
+                            canonical_pointer = %acl_dec.canonical_pointer,
+                            policy_version = acl_dec.policy_version,
+                            reason = %acl_dec.reason,
+                            "ACL observe-mode violation detected"
+                        );
+                    }
+                    crate::acl::AclAction::Allow => {}
+                }
+            }
+            acl_requires_masking = compiled_acl.requires_masking(&req.columns);
+        } else if self
+            .require_synced_acl
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return deny(
+                "agent_acl",
+                format!(
+                    "agent '{}' has no synced ACL policy (fail-closed mode enabled)",
+                    req.agent_id
+                ),
+            );
+        }
+
         // ── Layer 3: Table (DML/DDL) ─────────────────────────────────────────
         if let Some(tbl_act) = req.table_action {
             if rules.approval_required_actions.contains(&tbl_act) {
@@ -636,7 +818,7 @@ impl PolicyEvaluator for GatewayPolicyEngine {
         // ── Layer 4: Column ──────────────────────────────────────────────────
         let primary_table = req.tables.first().map(String::as_str);
         let mut effective_columns = HashMap::new();
-        let mut needs_masking = false;
+        let mut needs_masking = acl_requires_masking;
         for col in &req.columns {
             let pol = rules.column_policy(primary_table, col);
             if req.is_write && matches!(pol, ColumnPolicy::ReadOnly | ColumnPolicy::DenyHidden) {
@@ -727,6 +909,143 @@ impl PolicyEvaluator for GatewayPolicyEngine {
             effective_columns,
         }
     }
+}
+
+/// Enforces schema, table, collection, and column allowlists / denylists (denylist wins).
+fn enforce_object_acls(
+    rules: &PolicyRuleSet,
+    tables: &[String],
+    columns: &[String],
+) -> Option<(&'static str, String)> {
+    let matches_any = |list: &[String], candidate: &str| -> bool {
+        let c = candidate.to_ascii_lowercase();
+        list.iter().any(|entry| {
+            let e = entry.trim().to_ascii_lowercase();
+            if let Some(prefix) = e.strip_suffix(".*") {
+                c == prefix || c.starts_with(&format!("{prefix}."))
+            } else {
+                e == c
+            }
+        })
+    };
+
+    for raw_obj in tables {
+        let obj = raw_obj
+            .trim()
+            .trim_matches('"')
+            .trim_matches('`')
+            .to_ascii_lowercase();
+        if obj.is_empty() {
+            continue;
+        }
+        let (schema_opt, bare_table) = match obj.split_once('.') {
+            Some((s, t)) => (Some(s), t),
+            None => (None, obj.as_str()),
+        };
+
+        // 0. Implicit system-catalog protection (default-deny even when allowed_schemas is unset)
+        const SYS_CATALOG_DENY: &[&str] = &[
+            "pg_authid",
+            "pg_shadow",
+            "pg_roles",
+            "pg_user",
+            "pg_catalog.pg_authid",
+            "pg_catalog.pg_shadow",
+            "pg_catalog.pg_roles",
+            "pg_catalog.pg_user",
+            "mysql.user",
+            "mysql.global_priv",
+            "mysql.db",
+            "admin.system.*",
+            "config.*",
+        ];
+        let is_sys_catalog = SYS_CATALOG_DENY.iter().any(|pat| {
+            if let Some(prefix) = pat.strip_suffix(".*") {
+                obj == prefix || obj.starts_with(&format!("{prefix}."))
+            } else {
+                obj == *pat || bare_table == *pat
+            }
+        });
+        if is_sys_catalog {
+            return Some((
+                "database_schema",
+                format!("system catalog '{obj}' is protected by default-deny policy"),
+            ));
+        }
+
+        // 1. Schema denylist / allowlist
+        if let Some(schema) = schema_opt {
+            if matches_any(&rules.denied_schemas, schema) {
+                return Some((
+                    "database_schema",
+                    format!("schema '{schema}' is explicitly denied by policy"),
+                ));
+            }
+            if !rules.allowed_schemas.is_empty() && !matches_any(&rules.allowed_schemas, schema) {
+                return Some((
+                    "database_schema",
+                    format!("schema '{schema}' is not in allowed_schemas"),
+                ));
+            }
+        }
+
+        // 2. Table / Collection denylist (denylist always wins)
+        if matches_any(&rules.blocked_tables, &obj) || matches_any(&rules.blocked_tables, bare_table)
+        {
+            return Some((
+                "table",
+                format!("table '{obj}' is explicitly blocked by policy"),
+            ));
+        }
+        if matches_any(&rules.blocked_collections, &obj)
+            || matches_any(&rules.blocked_collections, bare_table)
+        {
+            return Some((
+                "table",
+                format!("collection '{obj}' is explicitly blocked by policy"),
+            ));
+        }
+
+        // 3. Table / Collection allowlist (when non-empty)
+        if !rules.allowed_tables.is_empty()
+            && !matches_any(&rules.allowed_tables, &obj)
+            && !matches_any(&rules.allowed_tables, bare_table)
+        {
+            return Some(("table", format!("table '{obj}' is not in allowed_tables")));
+        }
+        if !rules.allowed_collections.is_empty()
+            && !matches_any(&rules.allowed_collections, &obj)
+            && !matches_any(&rules.allowed_collections, bare_table)
+        {
+            return Some((
+                "table",
+                format!("collection '{obj}' is not in allowed_collections"),
+            ));
+        }
+    }
+
+    // 4. Explicit blocked_columns enforcement
+    for raw_col in columns {
+        let col = raw_col
+            .trim()
+            .trim_matches('"')
+            .trim_matches('`')
+            .to_ascii_lowercase();
+        if col.is_empty() {
+            continue;
+        }
+        let bare_col = col.rsplit('.').next().unwrap_or(&col);
+        if matches_any(&rules.blocked_columns, &col)
+            || matches_any(&rules.blocked_columns, bare_col)
+        {
+            return Some((
+                "column",
+                format!("column '{col}' is explicitly blocked by policy"),
+            ));
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]

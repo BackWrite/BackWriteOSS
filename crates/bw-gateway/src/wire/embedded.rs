@@ -122,8 +122,21 @@ pub fn execute_sqlite_through_gateway(
     environment: TargetEnvironment,
     raw_sql: &str,
 ) -> GatewayResult<GatewayQueryResult> {
+    if raw_sql
+        .to_ascii_lowercase()
+        .contains("pragma")
+        && raw_sql.to_ascii_lowercase().contains("busy_timeout")
+    {
+        return Err(GatewayError::SqlGuardrailRejected(
+            "PRAGMA busy_timeout overrides are blocked by Backwrite timeout policy".to_string(),
+        ));
+    }
+
     let conn = Connection::open(db_path)
         .map_err(|e| GatewayError::storage(format!("open {}", db_path.display()), e))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(
+        pipeline.config.guardrails.lock_timeout_ms.max(100),
+    ));
     let schema_map = introspect_sqlite_table_columns(&conn)?;
 
     let prep = pipeline.prepare_sql(
@@ -134,6 +147,32 @@ pub fn execute_sqlite_through_gateway(
         raw_sql,
         &schema_map,
     )?;
+
+    // Install wall-clock interrupt watchdog (`sqlite3_interrupt` via `InterruptHandle`) so runaway
+    // Cartesian joins or infinite recursive CTEs abort deterministically at `statement_timeout_ms`
+    // with zero per-opcode overhead on fast queries.
+    let _timeout_guard = if pipeline.config.guardrails.statement_timeout_ms > 0 {
+        let handle = conn.get_interrupt_handle();
+        let timeout = std::time::Duration::from_millis(pipeline.config.guardrails.statement_timeout_ms);
+        let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let bg_state = std::sync::Arc::clone(&state);
+        let thread = std::thread::spawn(move || {
+            let (lock, cvar) = &*bg_state;
+            let done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (done, _) = cvar
+                .wait_timeout_while(done, timeout, |finished| !*finished)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*done {
+                handle.interrupt();
+            }
+        });
+        Some(SqliteInterruptGuard {
+            state,
+            thread: Some(thread),
+        })
+    } else {
+        None
+    };
 
     let is_dry_run = prep.decision.outcome == EnforcementOutcome::DryRun;
     // Strip the outer `BEGIN; ...; ROLLBACK;` when executing via rusqlite transaction API
@@ -614,4 +653,22 @@ fn find_cached_duckdb_cli(bw_home: &Path, version: &str) -> Option<std::path::Pa
         .join("bin")
         .join("duckdb");
     candidate.is_file().then_some(candidate)
+}
+
+struct SqliteInterruptGuard {
+    state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SqliteInterruptGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_one();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
 }

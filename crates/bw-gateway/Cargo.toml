@@ -10,14 +10,20 @@ description = "Backwrite Rust wire-protocol proxy, AES-256-GCM + HMAC blind-inde
 
 [dependencies]
 aes-gcm.workspace = true
+aho-corasick.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+bson.workspace = true
 bw-engine = { path = "../bw-engine" }
 bytes.workspace = true
+cedar-policy.workspace = true
 chrono.workspace = true
+ed25519-dalek.workspace = true
+globset.workspace = true
 hex.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+phf.workspace = true
 rand.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
@@ -27,13 +33,17 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
+sqlparser.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 toml.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

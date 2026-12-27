@@ -14,31 +14,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
-
-/// Dangerous Valkey commands unconditionally blocked for non-admin agent sessions.
-const BLOCKED_RESP_COMMANDS: &[&str] = &[
-    "FLUSHALL",
-    "FLUSHDB",
-    "CONFIG",
-    "DEBUG",
-    "SHUTDOWN",
-    "SCRIPT",
-    "EVAL",
-    "EVALSHA",
-    "FCALL",
-    "FUNCTION",
-    "MODULE",
-    "ACL",
-    "SLAVEOF",
-    "REPLICAOF",
-    "SAVE",
-    "BGSAVE",
-    "BGREWRITEAOF",
-    "MIGRATE",
-    "CLUSTER",
-];
 
 /// Standalone Valkey RESP2/RESP3 wire proxy implementing [`WireProxy`].
 pub struct RespWireProxy {
@@ -139,9 +116,51 @@ pub async fn serve_resp_listener_tls(
                 connections.spawn(async move {
                     if let Some(cfg) = tls {
                         let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
-                        if let Ok(tls_stream) = acceptor.accept(client).await {
+                        let guard = crate::wire::upstream::TlsAcceptGuard::from_config(
+                            &pipe.config.gateway,
+                        );
+                        if let Ok(tls_stream) = guard.accept(&acceptor, client).await {
+                            let mut sess = sess;
+                            let peer = crate::wire::upstream::extract_mtls_peer_details(
+                                tls_stream.get_ref().1.peer_certificates(),
+                            );
+                            if let Some(ref peer_info) = peer {
+                                if crate::wire::upstream::verify_mtls_peer_policy(
+                                    peer_info,
+                                    &pipe.revoked_certs,
+                                    pipe.config.gateway.mtls_enabled,
+                                )
+                                .is_err()
+                                {
+                                    return;
+                                }
+                                sess.agent_id = peer_info.agent_id.clone();
+                            } else if pipe.config.gateway.mtls_enabled {
+                                return;
+                            }
+                            let posture = crate::wire::upstream::extract_tls_posture(
+                                tls_stream.get_ref().1,
+                                peer.as_ref(),
+                                pipe.config.gateway.upstream_tls_enabled,
+                            );
+                            tracing::info!(
+                                agent_id = %sess.agent_id,
+                                branch_id = %rt.branch_id,
+                                tls_version = %posture.tls_version,
+                                cipher_suite = %posture.cipher_suite,
+                                sni = ?posture.sni,
+                                cert_san = ?posture.cert_san,
+                                cert_sha256_full = ?posture.cert_sha256_full,
+                                upstream_tls_verified = posture.upstream_tls_verified,
+                                "valkey/resp TLS/mTLS session posture verified"
+                            );
                             let _ = handle_resp_connection(tls_stream, pipe, rt, sess).await;
                         }
+                    } else if pipe.config.gateway.require_tls || pipe.config.gateway.mtls_enabled {
+                        tracing::warn!(
+                            branch_id = %rt.branch_id,
+                            "rejected plaintext Valkey/RESP connection (require_tls/mtls_enabled)"
+                        );
                     } else {
                         let _ = handle_resp_connection(client, pipe, rt, sess).await;
                     }
@@ -185,8 +204,11 @@ pub fn guard_and_rewrite_resp_command(
         layer: "resp_acl",
         reason: format!("{cmd}: {reason}"),
     };
-    if role != GatewayRole::Admin && BLOCKED_RESP_COMMANDS.contains(&cmd.as_str()) {
-        return Err(deny("administrative command requires admin"));
+    if role != GatewayRole::Admin
+        && crate::control::maps::lookup_resp_op(&cmd)
+            .is_some_and(crate::control::UniversalOp::is_blocked_for_non_admin)
+    {
+        return Err(deny("blocked by Universal Command Control Engine"));
     }
     let mut key_indices = Vec::new();
     let readonly;
@@ -375,15 +397,34 @@ where
     let (client_rd, mut client_wr) = tokio::io::split(client);
     let mut client_reader = BufReader::new(client_rd);
 
-    let upstream = TcpStream::connect(route.upstream_addr)
-        .await
-        .map_err(|e| GatewayError::io("connect upstream valkey", e))?;
-    let (up_rd, mut up_wr) = upstream.into_split();
+    let upstream =
+        crate::wire::upstream::connect_upstream(route.upstream_addr, &pipeline.config.gateway)
+            .await?;
+    let (up_rd, mut up_wr) = tokio::io::split(upstream);
     let mut up_reader = BufReader::new(up_rd);
 
     let mut session = session;
+    let mut tracked_conn = pipeline.conn_tracker.register(
+        &session.agent_id,
+        session.token_id.clone(),
+        &route.branch_id,
+        route.engine,
+        None,
+    );
     loop {
-        let Some(args) = read_resp_command(&mut client_reader, timeout).await? else {
+        let next_args = tokio::select! {
+            _ = tracked_conn.wait_killed() => {
+                let _ = client_wr
+                    .write_all(b"-ERR session terminated immediately by Backwrite kill-switch\r\n")
+                    .await;
+                let _ = up_wr.shutdown().await;
+                return Err(GatewayError::AuthFailed(
+                    "valkey session terminated by active kill-switch".into(),
+                ));
+            }
+            res = read_resp_command(&mut client_reader, timeout) => res?,
+        };
+        let Some(args) = next_args else {
             break;
         };
         let started = Instant::now();
@@ -453,8 +494,9 @@ where
                     .map_err(|e| GatewayError::io("flush upstream resp", e))?;
 
                 let reply = read_resp_value(&mut up_reader, timeout).await?;
+                let safe_reply = redact_resp_reply_dlp(&reply, &pipeline.audit.metrics());
                 client_wr
-                    .write_all(&reply)
+                    .write_all(&safe_reply)
                     .await
                     .map_err(|e| GatewayError::io("write client resp", e))?;
                 client_wr
@@ -598,4 +640,123 @@ async fn read_resp_value<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
         }
     }
     Ok(out)
+}
+
+/// Scans and redacts sensitive PII/secrets in outbound Valkey/Redis RESP2/RESP3 replies:
+/// - Bulk strings (`$<len>\r\n<payload>\r\n`)
+/// - Verbatim strings (`=<len>\r\ntxt:<payload>\r\n`, preserving 4-byte format prefix)
+/// - Nested RESP2/RESP3 arrays (`*<count>\r\n...`) and maps (`%<pairs>\r\n...`)
+///
+/// Safely skips binary/compressed payloads (gzip, zstd, zlib, protobuf/msgpack, NUL bytes).
+pub fn redact_resp_reply_dlp(reply: &[u8], metrics: &crate::audit::GatewayMetrics) -> Vec<u8> {
+    redact_resp_frame(reply, 0, metrics)
+        .map(|(out, _)| out)
+        .unwrap_or_else(|| reply.to_vec())
+}
+
+fn redact_resp_frame(
+    buf: &[u8],
+    depth: usize,
+    metrics: &crate::audit::GatewayMetrics,
+) -> Option<(Vec<u8>, usize)> {
+    if buf.is_empty() || depth > 16 {
+        return None;
+    }
+    let crlf_pos = buf.windows(2).position(|w| w == b"\r\n")?;
+    let header_end = crlf_pos + 2;
+    match buf[0] {
+        b'$' | b'=' => {
+            let prefix_byte = buf[0];
+            let len_str = std::str::from_utf8(&buf[1..crlf_pos]).ok()?;
+            let len: isize = len_str.parse().ok()?;
+            if len < 0 {
+                return Some((buf[..header_end].to_vec(), header_end));
+            }
+            let payload_len = usize::try_from(len).ok()?;
+            let frame_end = header_end + payload_len + 2;
+            if frame_end > buf.len() {
+                return None;
+            }
+            let payload_bytes = &buf[header_end..header_end + payload_len];
+            if !is_likely_text_payload(payload_bytes) {
+                return Some((buf[..frame_end].to_vec(), frame_end));
+            }
+            let Ok(payload_str) = std::str::from_utf8(payload_bytes) else {
+                return Some((buf[..frame_end].to_vec(), frame_end));
+            };
+            let started = std::time::Instant::now();
+            let (verbatim_prefix, scan_slice) = if prefix_byte == b'='
+                && payload_str.len() >= 4
+                && payload_str.as_bytes()[3] == b':'
+            {
+                (&payload_str[..4], &payload_str[4..])
+            } else {
+                ("", payload_str)
+            };
+            let dlp = crate::dlp::redact_content_dlp(scan_slice);
+            metrics.record_dlp_latency_us(
+                "valkey",
+                u64::try_from(started.elapsed().as_micros()).unwrap_or(0),
+            );
+            if dlp.findings.is_empty() {
+                return Some((buf[..frame_end].to_vec(), frame_end));
+            }
+            metrics.record_dlp_findings(&dlp.findings);
+            let new_payload_len = verbatim_prefix.len() + dlp.redacted.len();
+            let mut out = format!("{}{new_payload_len}\r\n", prefix_byte as char).into_bytes();
+            out.extend_from_slice(verbatim_prefix.as_bytes());
+            out.extend_from_slice(dlp.redacted.as_bytes());
+            out.extend_from_slice(b"\r\n");
+            Some((out, frame_end))
+        }
+        b'*' | b'%' => {
+            let is_map = buf[0] == b'%';
+            let count_str = std::str::from_utf8(&buf[1..crlf_pos]).ok()?;
+            let count: isize = count_str.parse().ok()?;
+            if count <= 0 {
+                return Some((buf[..header_end].to_vec(), header_end));
+            }
+            let items = usize::try_from(count).ok()? * if is_map { 2 } else { 1 };
+            let mut out = buf[..header_end].to_vec();
+            let mut cursor = header_end;
+            for _ in 0..items {
+                let (child_bytes, consumed) = redact_resp_frame(&buf[cursor..], depth + 1, metrics)?;
+                out.extend_from_slice(&child_bytes);
+                cursor += consumed;
+            }
+            Some((out, cursor))
+        }
+        // Simple strings (`+`), errors (`-`), integers (`:`), booleans (`#`), etc.
+        _ => Some((buf[..header_end].to_vec(), header_end)),
+    }
+}
+
+/// Fast magic-byte + printable-ASCII guard skipping gzip, zstd, zlib, PNG/JPEG/PDF,
+/// NUL bytes, and binary Protobuf/MessagePack blobs before running regex/entropy DLP.
+pub fn is_likely_text_payload(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    // Common compressed / binary magic headers: gzip, zstd, zlib, PNG, JPEG, PDF
+    if bytes.starts_with(&[0x1f, 0x8b])
+        || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        || bytes.starts_with(&[0x78, 0x9c])
+        || bytes.starts_with(&[0x78, 0xda])
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+        || bytes.starts_with(&[0xff, 0xd8, 0xff])
+        || bytes.starts_with(b"%PDF-")
+    {
+        return false;
+    }
+    let sample_len = bytes.len().min(512);
+    let mut non_text = 0usize;
+    for &b in &bytes[..sample_len] {
+        if b == 0 {
+            return false; // NUL byte -> binary payload (Protobuf / MessagePack / etc.)
+        }
+        if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+            non_text += 1;
+        }
+    }
+    non_text * 10 <= sample_len
 }
