@@ -121,7 +121,7 @@ pub async fn serve_mysql_listener_tls(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((client, _peer)) = accepted else {
+                let Ok((client, peer_addr)) = accepted else {
                     break;
                 };
                 let pipe = pipeline.clone();
@@ -129,6 +129,7 @@ pub async fn serve_mysql_listener_tls(
                 let sess = default_session.clone();
                 let tls = tls_config.clone();
                 connections.spawn(async move {
+                    let sess = pipe.resolve_tailnet_session(peer_addr, sess).await;
                     let _ = handle_mysql_connection(client, pipe, rt, sess, dialect, tls).await;
                 });
             }

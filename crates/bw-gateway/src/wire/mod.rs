@@ -99,6 +99,18 @@ pub struct PreparedQuery {
 /// Shared per-branch table -> columns metadata cache for live TCP wire proxies.
 pub type BranchSchemaCache = Arc<RwLock<HashMap<String, HashMap<String, Vec<String>>>>>;
 
+/// Runtime configuration for automatic Tailscale LocalAPI `WhoIs` session binding.
+#[derive(Clone, Debug)]
+pub struct TailscaleWhoIsBinding {
+    /// LocalAPI client (Unix domain socket or loopback HTTP).
+    pub client: Arc<bw_connectivity::tunnels::TailscaleWhoIsClient>,
+    /// When true, also invoke `WhoIs` for non-Tailnet peer IPs (intended for local tests).
+    pub force_non_tailnet: bool,
+}
+
+/// Thread-safe slot holding an optional [`TailscaleWhoIsBinding`].
+pub type TailscaleWhoIsSlot = Arc<RwLock<Option<TailscaleWhoIsBinding>>>;
+
 /// Unified security pipeline shared by all engine wire proxies and HTTP/MCP query routes.
 #[derive(Clone, Debug)]
 pub struct GatewayPipeline {
@@ -122,9 +134,57 @@ pub struct GatewayPipeline {
     pub conn_tracker: conn_tracker::ProxyConnTracker,
     /// Durable wire-level HITL approval pause/hold queue (`gateway_hitl.sqlite`).
     pub hitl: crate::hitl::HitlApprovalQueue,
+    /// Optional Tailscale LocalAPI `WhoIs` binding for automatic
+    /// zero-token Tailnet peer identity binding on accepted TCP connections.
+    pub tailscale_whois: TailscaleWhoIsSlot,
 }
 
 impl GatewayPipeline {
+    /// Configures a Tailscale LocalAPI `WhoIs` client on the live gateway pipeline.
+    /// Set `force_non_tailnet = true` only in tests where peers connect over `127.0.0.1`.
+    pub fn set_tailscale_whois(
+        &self,
+        client: Option<Arc<bw_connectivity::tunnels::TailscaleWhoIsClient>>,
+        force_non_tailnet: bool,
+    ) {
+        if let Ok(mut guard) = self.tailscale_whois.write() {
+            *guard = client.map(|client| TailscaleWhoIsBinding {
+                client,
+                force_non_tailnet,
+            });
+        }
+    }
+
+    /// Resolves a peer TCP socket address through Tailscale `WhoIs` (when configured and
+    /// `peer_addr` is a Tailnet IP `100.64.0.0/10` / `fd7a:115c:a1e0::/48`, or forced in tests)
+    /// and binds `agent_id` + `role` directly onto the returned [`SessionContext`].
+    pub async fn resolve_tailnet_session(
+        &self,
+        peer_addr: SocketAddr,
+        mut fallback: SessionContext,
+    ) -> SessionContext {
+        let cfg = self.tailscale_whois.read().ok().and_then(|g| g.clone());
+        let Some(binding) = cfg else {
+            return fallback;
+        };
+        if !binding.force_non_tailnet && !bw_connectivity::tunnels::is_tailscale_ip(peer_addr.ip())
+        {
+            return fallback;
+        }
+        match binding.client.whois(peer_addr).await {
+            Ok(bound) => {
+                fallback.agent_id = bound.agent_id;
+                if let Some(role) = crate::auth::GatewayRole::parse(&bound.role) {
+                    fallback.role = role;
+                }
+                fallback
+            }
+            Err(err) => {
+                tracing::warn!(%peer_addr, %err, "Tailscale WhoIs lookup failed; falling back to default session");
+                fallback
+            }
+        }
+    }
     /// Persists authorization before upstream execution so an unavailable audit store cannot be bypassed.
     pub fn record_admission(
         &self,

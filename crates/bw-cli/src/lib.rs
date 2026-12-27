@@ -21,6 +21,7 @@ mod paths_cmd;
 mod snapshot_cmd;
 mod trust_cmd;
 mod tui_cmd;
+mod tunnel_cmd;
 mod upgrade_cmd;
 mod wire_cmd;
 
@@ -92,6 +93,11 @@ enum Commands {
     Verify(connect_cmd::VerifyLedgerArgs),
     /// Generate throttled primary-key-chunked backfill SQL batches (`bw backfill`).
     Backfill(connect_cmd::BackfillArgs),
+    /// Zero-trust tunnel supervisors (`bw tunnel tailscale|zrok|cloudflare`).
+    Tunnel {
+        #[command(subcommand)]
+        action: tunnel_cmd::TunnelCommands,
+    },
     /// Create, verify and restore zstd backups.
     Backup {
         #[command(subcommand)]
@@ -508,6 +514,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Perf(args) => connect_cmd::run_perf(args, cli.json)?,
         Commands::Verify(args) => connect_cmd::run_verify_ledger(args, cli.json)?,
         Commands::Backfill(args) => connect_cmd::run_backfill(args, cli.json)?,
+        Commands::Tunnel { action } => tunnel_cmd::run(mgr.home(), action, cli.json).await?,
         Commands::Trust { action } => trust_cmd::run(action)?,
         Commands::Engine { action } => match action {
             EngineCommands::Catalog { engine } => {

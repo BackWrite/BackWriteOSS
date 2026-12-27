@@ -9,7 +9,9 @@ use crate::egress::EgressGuard;
 use crate::oidc::{JwksVerifier, VerifiedOidcClaims};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Authoritative identity resolved from a zero-trust mesh or tunnel layer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,18 +52,47 @@ struct TailscaleUserProfile {
     display_name: String,
 }
 
-/// Tailscale LocalAPI `WhoIs` client binding peer Tailnet sockets to RBAC roles.
-#[derive(Clone)]
+/// Transport used by [`TailscaleWhoIsClient`] to reach `tailscaled` LocalAPI.
+#[derive(Debug, Clone)]
+pub enum TailscaleTransport {
+    /// Loopback HTTP endpoint (e.g. `http://127.0.0.1:41112` or `tsnet` sidecar).
+    LoopbackHttp(String),
+    /// Unix domain socket (default `/var/run/tailscale/tailscaled.sock` on Linux/macOS).
+    UnixSocket(PathBuf),
+}
+
+/// Returns `true` if `ip` belongs to Tailscale's CGNAT (`100.64.0.0/10`) or
+/// Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) address space.
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0b1100_0000) == 64
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+/// Tailscale LocalAPI `WhoIs` client binding peer Tailnet sockets to RBAC roles
+/// over either `/var/run/tailscale/tailscaled.sock` (Unix domain socket) or loopback HTTP.
+#[derive(Debug, Clone)]
 pub struct TailscaleWhoIsClient {
-    localapi_base: String,
+    transport: TailscaleTransport,
     http: reqwest::Client,
 }
 
 impl TailscaleWhoIsClient {
-    /// Creates a client pointing at a local Tailscale LocalAPI endpoint
+    /// Creates a client pointing at a local Tailscale LocalAPI HTTP endpoint
     /// (e.g. `http://127.0.0.1:41112` or `tsnet` sidecar).
     pub fn new(localapi_base: impl Into<String>) -> Result<Self> {
-        let base = localapi_base.into().trim().trim_end_matches('/').to_string();
+        let base = localapi_base
+            .into()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         ensure!(
             base.starts_with("http://127.0.0.1")
                 || base.starts_with("http://localhost")
@@ -75,35 +106,140 @@ impl TailscaleWhoIsClient {
             .build()
             .context("build Tailscale LocalAPI client")?;
         Ok(Self {
-            localapi_base: base,
+            transport: TailscaleTransport::LoopbackHttp(base),
             http,
         })
     }
 
-    /// Queries `/localapi/v0/whois?addr=<peer_addr>` and maps Tailnet user/tags
-    /// into an authoritative [`BoundTunnelIdentity`].
-    pub async fn whois(&self, peer_addr: SocketAddr) -> Result<BoundTunnelIdentity> {
-        let url = format!("{}/localapi/v0/whois?addr={peer_addr}", self.localapi_base);
-        let resp = self
-            .http
-            .get(&url)
-            .header("Sec-Tailscale", "localapi")
-            .send()
-            .await
-            .context("Tailscale LocalAPI WhoIs request failed")?;
+    /// Creates a client talking directly to `tailscaled` over a Unix domain socket
+    /// (typically `/var/run/tailscale/tailscaled.sock`).
+    pub fn from_unix_socket(socket_path: impl AsRef<Path>) -> Result<Self> {
+        let path = socket_path.as_ref().to_path_buf();
         ensure!(
-            resp.status().is_success(),
-            "Tailscale LocalAPI WhoIs returned HTTP {}",
-            resp.status()
+            !path.as_os_str().is_empty(),
+            "Tailscale Unix socket path must not be empty"
         );
-        let body = resp
-            .text()
-            .await
-            .context("read Tailscale WhoIs response")?;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .context("build Tailscale LocalAPI client")?;
+        Ok(Self {
+            transport: TailscaleTransport::UnixSocket(path),
+            http,
+        })
+    }
+
+    /// Queries `/localapi/v0/whois?addr=<peer_addr>` over Unix socket or loopback HTTP
+    /// and maps Tailnet user/tags into an authoritative [`BoundTunnelIdentity`].
+    pub async fn whois(&self, peer_addr: SocketAddr) -> Result<BoundTunnelIdentity> {
+        let body = match &self.transport {
+            TailscaleTransport::LoopbackHttp(base) => {
+                let url = format!("{base}/localapi/v0/whois?addr={peer_addr}");
+                let resp = self
+                    .http
+                    .get(&url)
+                    .header("Sec-Tailscale", "localapi")
+                    .send()
+                    .await
+                    .context("Tailscale LocalAPI WhoIs HTTP request failed")?;
+                ensure!(
+                    resp.status().is_success(),
+                    "Tailscale LocalAPI WhoIs returned HTTP {}",
+                    resp.status()
+                );
+                resp.text()
+                    .await
+                    .context("read Tailscale WhoIs HTTP response")?
+            }
+            TailscaleTransport::UnixSocket(sock_path) => {
+                whois_over_unix_socket(sock_path, peer_addr).await?
+            }
+        };
         let parsed: TailscaleWhoIsResponse =
             serde_json::from_str(&body).context("parse Tailscale WhoIs JSON response")?;
         Ok(map_tailscale_identity(&parsed))
     }
+}
+
+#[cfg(unix)]
+async fn whois_over_unix_socket(sock_path: &Path, peer_addr: SocketAddr) -> Result<String> {
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::UnixStream::connect(sock_path),
+    )
+    .await
+    .context("connect to Tailscale Unix socket timed out")?
+    .with_context(|| format!("connect to Tailscale Unix socket '{}'", sock_path.display()))?;
+
+    let req = format!(
+        "GET /localapi/v0/whois?addr={peer_addr} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nSec-Tailscale: localapi\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .context("write HTTP request to Tailscale Unix socket")?;
+
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read_to_end(&mut raw),
+    )
+    .await
+    .context("read Tailscale Unix socket response timed out")?
+    .context("read Tailscale Unix socket response")?;
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from Tailscale Unix socket"))?;
+    let headers = String::from_utf8_lossy(&raw[..split]);
+    let status_line = headers.lines().next().unwrap_or("");
+    ensure!(
+        status_line.contains(" 200 "),
+        "Tailscale LocalAPI Unix socket returned non-200 status: {status_line}"
+    );
+    let body_bytes = &raw[split + 4..];
+    // Handle chunked transfer encoding if `tailscaled` responds chunked over HTTP/1.1
+    if headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return decode_http_chunked(body_bytes);
+    }
+    String::from_utf8(body_bytes.to_vec()).context("Tailscale WhoIs body is not UTF-8")
+}
+
+#[cfg(not(unix))]
+async fn whois_over_unix_socket(_sock_path: &Path, _peer_addr: SocketAddr) -> Result<String> {
+    anyhow::bail!("Tailscale Unix domain socket transport is only supported on Unix platforms; use loopback HTTP on Windows")
+}
+
+#[cfg(unix)]
+fn decode_http_chunked(raw: &[u8]) -> Result<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+            .context("invalid chunk size")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).context("parse hex chunk size")?;
+        pos += rel_crlf + 2;
+        if size == 0 {
+            break;
+        }
+        ensure!(pos + size <= raw.len(), "truncated HTTP chunked body");
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size + 2; // skip trailing \r\n
+    }
+    String::from_utf8(out).context("decoded chunked body is not UTF-8")
 }
 
 fn map_tailscale_identity(resp: &TailscaleWhoIsResponse) -> BoundTunnelIdentity {
@@ -155,7 +291,10 @@ impl CloudflareAccessVerifier {
         egress: &EgressGuard,
     ) -> Result<Self> {
         let domain = team_domain.trim().trim_end_matches('/');
-        ensure!(!domain.is_empty(), "Cloudflare team domain must not be empty");
+        ensure!(
+            !domain.is_empty(),
+            "Cloudflare team domain must not be empty"
+        );
         let issuer = if domain.starts_with("https://") {
             domain.to_string()
         } else {
@@ -166,7 +305,10 @@ impl CloudflareAccessVerifier {
         Ok(Self { jwks })
     }
 
-    pub fn verify_assertion(&self, cf_jwt: &str) -> Result<(VerifiedOidcClaims, BoundTunnelIdentity)> {
+    pub fn verify_assertion(
+        &self,
+        cf_jwt: &str,
+    ) -> Result<(VerifiedOidcClaims, BoundTunnelIdentity)> {
         let claims = self.jwks.verify_jwt(cf_jwt)?;
         let role = claims
             .role

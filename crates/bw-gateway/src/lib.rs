@@ -36,7 +36,9 @@ pub use acl::{
     AclAction, AclDecision, AclEvalRequest, AclOpKind, ActionScopedAllowDeny, AgentAclPolicy,
     AllowDenyGlob, ColumnAclPolicy, CompiledAclStore, CompiledAgentPolicy, PolicyMode,
 };
-pub use adapter::{BranchProvider, EngineAdapter, MaskingStream, PolicySieve, SieveInspection, WireAdapter};
+pub use adapter::{
+    BranchProvider, EngineAdapter, MaskingStream, PolicySieve, SieveInspection, WireAdapter,
+};
 pub use ast_guard::{
     check_explain_plan, check_explain_seq_scan, parse_and_guard_sql, rewrite_sql,
     split_sql_statements, sql_has_select_star, ParsedSql, RewrittenSql, SqlDialect, StatementKind,
@@ -132,6 +134,33 @@ pub fn open_gateway_pipeline(bw_home: &Path) -> GatewayResult<GatewayPipeline> {
 
     let hitl = HitlApprovalQueue::open(bw_home)?;
 
+    let ts_client = if let Ok(sock) = std::env::var("BACKWRITE_TAILSCALE_SOCK") {
+        bw_connectivity::tunnels::TailscaleWhoIsClient::from_unix_socket(&sock)
+            .ok()
+            .map(|c| wire::TailscaleWhoIsBinding {
+                client: Arc::new(c),
+                force_non_tailnet: false,
+            })
+    } else if let Ok(api) = std::env::var("BACKWRITE_TAILSCALE_LOCALAPI") {
+        bw_connectivity::tunnels::TailscaleWhoIsClient::new(&api)
+            .ok()
+            .map(|c| wire::TailscaleWhoIsBinding {
+                client: Arc::new(c),
+                force_non_tailnet: false,
+            })
+    } else if std::env::var("BACKWRITE_TAILSCALE_WHOIS").is_ok_and(|v| v == "1" || v == "true") {
+        bw_connectivity::tunnels::TailscaleWhoIsClient::from_unix_socket(
+            "/var/run/tailscale/tailscaled.sock",
+        )
+        .ok()
+        .map(|c| wire::TailscaleWhoIsBinding {
+            client: Arc::new(c),
+            force_non_tailnet: false,
+        })
+    } else {
+        None
+    };
+
     Ok(GatewayPipeline {
         config,
         crypto,
@@ -143,5 +172,6 @@ pub fn open_gateway_pipeline(bw_home: &Path) -> GatewayResult<GatewayPipeline> {
         revoked_certs: RevokedCertStore::new(),
         conn_tracker: ProxyConnTracker::new(),
         hitl,
+        tailscale_whois: Arc::new(std::sync::RwLock::new(ts_client)),
     })
 }

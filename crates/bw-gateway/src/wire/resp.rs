@@ -106,7 +106,7 @@ pub async fn serve_resp_listener_tls(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((client, _peer)) = accepted else {
+                let Ok((client, peer_addr)) = accepted else {
                     break;
                 };
                 let pipe = pipeline.clone();
@@ -114,6 +114,7 @@ pub async fn serve_resp_listener_tls(
                 let sess = default_session.clone();
                 let tls = tls_config.clone();
                 connections.spawn(async move {
+                    let sess = pipe.resolve_tailnet_session(peer_addr, sess).await;
                     if let Some(cfg) = tls {
                         let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
                         let guard = crate::wire::upstream::TlsAcceptGuard::from_config(
@@ -720,7 +721,8 @@ fn redact_resp_frame(
             let mut out = buf[..header_end].to_vec();
             let mut cursor = header_end;
             for _ in 0..items {
-                let (child_bytes, consumed) = redact_resp_frame(&buf[cursor..], depth + 1, metrics)?;
+                let (child_bytes, consumed) =
+                    redact_resp_frame(&buf[cursor..], depth + 1, metrics)?;
                 out.extend_from_slice(&child_bytes);
                 cursor += consumed;
             }
