@@ -10,6 +10,12 @@
 //! engines, and against the branch target the caller passes for server engines.
 //! The called target is the only place SQL runs.
 
+pub mod explain;
+pub mod hyperscale;
+pub mod lock_linter;
+pub mod perf_verify;
+pub mod schema_ops;
+
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
