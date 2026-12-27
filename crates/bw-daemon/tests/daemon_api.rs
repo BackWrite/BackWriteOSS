@@ -3,6 +3,8 @@
 //! End-to-end HTTP and SSE integration tests for `bw-daemon`, proving all
 //! `bw-engine` and `bw-cow` routes work over localhost TCP.
 
+mod common;
+
 use bw_daemon::{build_router, DaemonState};
 use bw_engine::catalog::EngineKind;
 use bw_engine::drivers::{InstanceConfig, InstancePaths};
@@ -13,22 +15,12 @@ use std::path::Path;
 use tokio::net::TcpListener;
 
 fn seed_sqlite_instance(bw_home: &Path, name: &str) {
+    common::seed_sqlite_runtime(bw_home, "3.55", "3.55.0");
     let paths = InstancePaths::for_instance(bw_home, name);
     fs::create_dir_all(&paths.main_data_dir).expect("create main_data_dir");
     fs::create_dir_all(&paths.config_dir).expect("create config_dir");
     fs::create_dir_all(&paths.run_dir).expect("create run_dir");
     fs::create_dir_all(&paths.logs_dir).expect("create logs_dir");
-
-    let runtime_dir = bw_home.join("engines/sqlite/3.55/bin");
-    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
-    let runtime_bin = runtime_dir.join("sqlite3");
-    fs::write(&runtime_bin, "#!/bin/sh\necho '3.55.0'\n").expect("write runtime stub");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o755))
-            .expect("chmod runtime stub");
-    }
 
     let cfg = InstanceConfig::new(
         name.to_string(),
@@ -53,17 +45,6 @@ fn seed_duckdb_instance(bw_home: &Path, name: &str) {
     fs::create_dir_all(&paths.config_dir).expect("create config_dir");
     fs::create_dir_all(&paths.run_dir).expect("create run_dir");
     fs::create_dir_all(&paths.logs_dir).expect("create logs_dir");
-
-    let runtime_dir = bw_home.join("engines/sqlite/3.55/bin");
-    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
-    let runtime_bin = runtime_dir.join("sqlite3");
-    fs::write(&runtime_bin, "#!/bin/sh\necho '3.55.0'\n").expect("write runtime stub");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o755))
-            .expect("chmod runtime stub");
-    }
 
     let cfg = InstanceConfig::new(
         name.to_string(),
@@ -590,6 +571,7 @@ async fn full_daemon_http_and_sse_lifecycle() {
 async fn change_changeset_release_http_lifecycle() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let bw_home = tmp.path();
+    seed_sqlite_instance(bw_home, "demo");
     let base_db = bw_home.join("base.sqlite");
     let branch_db = bw_home.join("branch.sqlite");
     let target_db = bw_home.join("target.sqlite");
@@ -715,11 +697,15 @@ async fn change_changeset_release_http_lifecycle() {
         &format!("{base}/v1/releases/{rel_id}/checks"),
         serde_json::json!({
             "target_db": target_db.to_string_lossy(),
+            "shadow_queries": [
+                {"name":"account_by_id","sql":"SELECT id,email FROM accounts WHERE id=1"},
+                {"name":"invoices_for_account","sql":"SELECT id,account_id,amount FROM invoices WHERE account_id=1"}
+            ],
         }),
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(checked["state"], "READY");
+    assert_eq!(checked["state"], "READY", "{checked}");
     assert_eq!(checked["checks"].as_array().expect("checks").len(), 4);
 
     // 8. Promote release to target DB

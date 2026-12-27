@@ -996,6 +996,161 @@ pub(crate) async fn gateway_proxy_stop(
     ))
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct GatewayRevokePayload {
+    token_id: Option<String>,
+    agent_id: Option<String>,
+    tunnel_id: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+/// Rejects agent proxy tokens (`bw_tok_*`) on human-only control endpoints (HITL approve/reject & revoke).
+fn require_human_operator(headers: &HeaderMap) -> Result<(), ApiError> {
+    let raw_auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let x_tok = headers
+        .get("x-backwrite-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if raw_auth.contains("bw_tok_") || x_tok.contains("bw_tok_") {
+        return Err(ApiError::Unauthorized(
+            "agent proxy tokens are forbidden on human-only HITL/kill-switch endpoints".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /v1/gateway/revoke` — instant active-socket kill-switch & token/agent revocation (human/admin only).
+pub(crate) async fn gateway_revoke(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<GatewayRevokePayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    require_human_operator(&headers)?;
+    let actor = state.actor_label(&headers);
+    let gw = state.gateway()?;
+    let mut killed = 0usize;
+    if let Some(ref tok) = payload.token_id {
+        let _ = gw.pipeline().auth.revoke_token(tok);
+        killed += gw.pipeline().conn_tracker.revoke_token(tok);
+    }
+    if let Some(ref agent) = payload.agent_id {
+        let _ = gw.pipeline().policy.remove_agent_policy(agent);
+        killed += gw.pipeline().conn_tracker.revoke_agent(agent);
+    }
+    if let Some(ref tunnel) = payload.tunnel_id {
+        killed += gw.pipeline().conn_tracker.revoke_tunnel(tunnel);
+    }
+    if payload.all {
+        killed += gw.pipeline().conn_tracker.set_emergency_paused(true);
+    }
+    let _ = gw.pipeline().audit.record_query(&bw_gateway::AuditQueryInput {
+        trace_id: &format!("rev-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+        agent_id: &actor,
+        role: GatewayRole::Admin,
+        branch_id: "control-plane",
+        engine: EngineKind::Postgres,
+        raw_sql: &format!(
+            "GATEWAY_REVOKE killed={killed} all={} agent={:?} token={:?} tunnel={:?}",
+            payload.all, payload.agent_id, payload.token_id, payload.tunnel_id
+        ),
+        tables_touched: &[],
+        columns_masked: &[],
+        rows_returned: killed as u64,
+        outcome: EnforcementOutcome::Allow,
+        latency_us: 0,
+    });
+    Ok(Json(serde_json::json!({
+        "revoked": true,
+        "actor": actor,
+        "active_connections_killed": killed,
+        "emergency_paused": gw.pipeline().conn_tracker.is_emergency_paused(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct HitlResolvePayload {
+    note: Option<String>,
+}
+
+/// `GET /v1/gateway/approvals` — lists pending HITL approval requests.
+pub(crate) async fn list_hitl_approvals(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let gw = state.gateway()?;
+    let pending = gw.pipeline().hitl.list(true, 100)?;
+    Ok(Json(serde_json::json!({ "approvals": pending })))
+}
+
+/// `POST /v1/gateway/approvals/{id}/approve` — approves a held HITL request (human/admin only, no self-approval).
+pub(crate) async fn approve_hitl_request(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<HitlResolvePayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    require_human_operator(&headers)?;
+    let gw = state.gateway()?;
+    // Always use verified authenticated human operator identity (never client-supplied spoofable `decided_by`).
+    let actor = state.actor_label(&headers);
+    let res = gw
+        .pipeline()
+        .hitl
+        .approve(&id, &actor, payload.note.as_deref())?;
+    let _ = gw.pipeline().audit.record_query(&bw_gateway::AuditQueryInput {
+        trace_id: &format!("hitl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+        agent_id: &actor,
+        role: GatewayRole::Admin,
+        branch_id: "hitl",
+        engine: EngineKind::Postgres,
+        raw_sql: &format!("HITL_APPROVE id={id} approved_by={actor}"),
+        tables_touched: &[],
+        columns_masked: &[],
+        rows_returned: 0,
+        outcome: EnforcementOutcome::Allow,
+        latency_us: 0,
+    });
+    Ok(Json(serde_json::json!({ "resolution": res, "approved_by": actor })))
+}
+
+/// `POST /v1/gateway/approvals/{id}/reject` — rejects a held HITL request (human/admin only).
+pub(crate) async fn reject_hitl_request(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<HitlResolvePayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    require_human_operator(&headers)?;
+    let gw = state.gateway()?;
+    let actor = state.actor_label(&headers);
+    let res = gw
+        .pipeline()
+        .hitl
+        .reject(&id, &actor, payload.note.as_deref())?;
+    let _ = gw.pipeline().audit.record_query(&bw_gateway::AuditQueryInput {
+        trace_id: &format!("hitl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+        agent_id: &actor,
+        role: GatewayRole::Admin,
+        branch_id: "hitl",
+        engine: EngineKind::Postgres,
+        raw_sql: &format!("HITL_REJECT id={id} rejected_by={actor}"),
+        tables_touched: &[],
+        columns_masked: &[],
+        rows_returned: 0,
+        outcome: EnforcementOutcome::Deny,
+        latency_us: 0,
+    });
+    Ok(Json(serde_json::json!({ "resolution": res, "rejected_by": actor })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

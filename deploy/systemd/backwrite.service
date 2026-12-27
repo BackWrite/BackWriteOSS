@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Backwrite Database Security Gateway & Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=backwrite
+StateDirectoryMode=0700
+ConfigurationDirectory=backwrite
+ConfigurationDirectoryMode=0750
+Environment=BACKWRITE_HOME=/var/lib/backwrite
+ExecStart=/usr/local/bin/bw daemon start --bind 127.0.0.1:7432
+Restart=on-failure
+RestartSec=3s
+
+# Strict Linux sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -48,4 +48,21 @@ export class BackwriteClient {
   harnessSeedPii(table: string, count?: number, seed?: string): Promise<Record<string, unknown>>;
   harnessIssueJwt(payload: { sub: string; role?: string; org_id?: string; tenant_id?: string; ttl_secs?: number }): Promise<Record<string, unknown>>;
   prometheusMetrics(): Promise<string>;
+  listApprovals(): Promise<Record<string, unknown>>;
+  approveHitl(approvalId: string, note?: string | null): Promise<Record<string, unknown>>;
+  rejectHitl(approvalId: string, note?: string | null): Promise<Record<string, unknown>>;
+  revokeAgent(agentId: string, reason?: string | null): Promise<Record<string, unknown>>;
+  fetchRiskReport(): Promise<Record<string, unknown>>;
+  static mintVirtualUri(opts: {
+    alias: string;
+    branch?: string;
+    engine?: string;
+    proxyHost?: string;
+    proxyPort?: number;
+    agentRole?: string;
+    proxyToken: string;
+    mode?: "ro" | "rw-hitl" | "observe";
+    ttlLabel?: string;
+    requireTls?: boolean;
+  }): string;
 }

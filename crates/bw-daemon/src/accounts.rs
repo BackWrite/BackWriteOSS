@@ -478,7 +478,12 @@ impl AccountStore {
                stopped_at INTEGER,
                revoked_at INTEGER
              );
-             CREATE TABLE IF NOT EXISTS security_events (
+             CREATE TABLE IF NOT EXISTS recovery_codes (
+                code_hash TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL
+              );
+              CREATE TABLE IF NOT EXISTS security_events (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                account_id TEXT,
                event TEXT NOT NULL,
@@ -692,17 +697,24 @@ impl AccountStore {
                 "account role must be owner, admin, or member".into(),
             ));
         }
-        if principal.account_role != "owner" && role != "member" {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let now = now_ts();
+        let actor_role = self.management_role(principal, now)?;
+        if actor_role != "owner" && role != "member" {
             return Err(ApiError::Forbidden(
                 "only the owner can create admin or owner accounts".into(),
             ));
         }
         let account = self.insert_account_row(username, None, display_name, password, &role)?;
-        self.record_event(
-            Some(&account.id),
-            "account_created",
-            &format!("role {role} created by {}", principal.username),
-        );
+        self.conn.execute(
+            "INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'account_created',?2,?3)",
+            params![account.id, format!("role {role} created by account {}", principal.account_id), now],
+        ).map_err(store_error)?;
+        transaction.commit().map_err(store_error)?;
         Ok(account)
     }
 
@@ -726,6 +738,132 @@ impl AccountStore {
         Ok(account)
     }
 
+    // Call under the mutation's IMMEDIATE transaction so revocation cannot race authority.
+    fn management_role(&self, principal: &Principal, now: i64) -> Result<String, ApiError> {
+        if principal.session_kind == "legacy" || !principal.can_manage_access() {
+            return Err(ApiError::Forbidden(
+                "account owner or admin access required".into(),
+            ));
+        }
+        let actor_role: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT a.role FROM accounts a JOIN sessions s ON s.account_id=a.id
+             LEFT JOIN devices d ON d.id=s.device_id
+             WHERE a.id=?1 AND s.id=?2 AND a.status='active' AND s.scope='owner'
+               AND a.role IN ('owner','admin') AND s.revoked_at IS NULL
+               AND s.idle_expires_at>?3 AND s.absolute_expires_at>?3
+               AND (s.device_id IS NULL OR d.status='approved')",
+                params![principal.account_id, principal.session_id, now],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        actor_role.ok_or_else(|| ApiError::Unauthorized("sign in again to manage access".into()))
+    }
+
+    pub fn set_account_status(
+        &self,
+        principal: &Principal,
+        id_or_username: &str,
+        status: &str,
+    ) -> Result<AccountView, ApiError> {
+        if !matches!(status, "active" | "disabled") {
+            return Err(ApiError::BadRequest(
+                "account status must be active or disabled".into(),
+            ));
+        }
+        if principal.session_kind == "legacy" || !principal.can_manage_access() {
+            return Err(ApiError::Forbidden(
+                "account owner or admin access required".into(),
+            ));
+        }
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let now = now_ts();
+        let actor_role = self.management_role(principal, now)?;
+        let needle = id_or_username.trim();
+        let target_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM accounts WHERE id=?1 OR lower(username)=lower(?1)
+             ORDER BY CASE WHEN id=?1 THEN 0 ELSE 1 END LIMIT 1",
+                [needle],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        let target_id = target_id.ok_or_else(|| ApiError::NotFound("account not found".into()))?;
+        let target = self.account_by_id(&target_id)?;
+        if target.id == principal.account_id && status == "disabled" {
+            return Err(ApiError::BadRequest(
+                "you cannot disable the account you are signed in with".into(),
+            ));
+        }
+        if target.role != "member" && actor_role != "owner" {
+            return Err(ApiError::Forbidden(
+                "only an owner can manage owner or admin accounts".into(),
+            ));
+        }
+        if status == "disabled" && target.role == "owner" && target.status == "active" {
+            let owners: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM accounts WHERE role='owner' AND status='active'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(store_error)?;
+            if owners <= 1 {
+                return Err(ApiError::Conflict(
+                    "cannot disable the last active owner account".into(),
+                ));
+            }
+        }
+        if target.status == status {
+            transaction.commit().map_err(store_error)?;
+            return Ok(target);
+        }
+        self.conn
+            .execute(
+                "UPDATE accounts SET status=?1,updated_at=?2 WHERE id=?3",
+                params![status, now, target.id],
+            )
+            .map_err(store_error)?;
+        // Apply on both transitions: re-enabling must never resurrect old credentials.
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at=?1 WHERE account_id=?2 AND revoked_at IS NULL",
+                params![now, target.id],
+            )
+            .map_err(store_error)?;
+        self.conn.execute(
+            "UPDATE device_requests SET status='denied' WHERE account_id=?1 AND status IN ('pending','approved')",
+            [&target.id],
+        ).map_err(store_error)?;
+        let event = if status == "disabled" {
+            "account_disabled"
+        } else {
+            "account_enabled"
+        };
+        self.conn
+            .execute(
+                "DELETE FROM recovery_codes WHERE account_id=?1",
+                [&target.id],
+            )
+            .map_err(store_error)?;
+        self.conn.execute(
+            "INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,?2,?3,?4)",
+            params![target.id,event,format!("changed by account {}",principal.account_id),now],
+        ).map_err(store_error)?;
+        let updated = self.account_by_id(&target.id)?;
+        transaction.commit().map_err(store_error)?;
+        Ok(updated)
+    }
+
     pub fn delete_account(
         &mut self,
         principal: &Principal,
@@ -736,11 +874,18 @@ impl AccountStore {
                 "owner access required to delete accounts".into(),
             ));
         }
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let now = now_ts();
+        let actor_role = self.management_role(principal, now)?;
         let needle = id_or_username.trim();
         let target_id: Option<String> = self
             .conn
             .query_row(
-                "SELECT id FROM accounts WHERE id=?1 OR lower(username)=lower(?1)",
+                "SELECT id FROM accounts WHERE id=?1 OR lower(username)=lower(?1) ORDER BY CASE WHEN id=?1 THEN 0 ELSE 1 END LIMIT 1",
                 [needle],
                 |row| row.get(0),
             )
@@ -753,17 +898,17 @@ impl AccountStore {
                 "you cannot delete the account you are signed in with".into(),
             ));
         }
-        if target.role == "owner" && principal.account_role != "owner" {
+        if target.role == "owner" && actor_role != "owner" {
             return Err(ApiError::Forbidden(
                 "only the owner can delete an owner account".into(),
             ));
         }
-        if target.role == "admin" && principal.account_role != "owner" {
+        if target.role == "admin" && actor_role != "owner" {
             return Err(ApiError::Forbidden(
                 "only the owner can delete an admin account".into(),
             ));
         }
-        if target.role == "owner" {
+        if target.role == "owner" && target.status == "active" {
             let owners: i64 = self
                 .conn
                 .query_row(
@@ -778,17 +923,14 @@ impl AccountStore {
                 ));
             }
         }
-        self.record_event(
-            Some(&principal.account_id),
-            "account_deleted",
-            &format!(
-                "account {} ({}) deleted by {}",
-                target.username, target.role, principal.username
-            ),
-        );
+        self.conn.execute(
+            "INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'account_deleted',?2,?3)",
+            params![principal.account_id, format!("deleted account {} by account {}", target.id, principal.account_id), now],
+        ).map_err(store_error)?;
         self.conn
             .execute("DELETE FROM accounts WHERE id=?1", [&target.id])
             .map_err(store_error)?;
+        transaction.commit().map_err(store_error)?;
         Ok(target)
     }
 
@@ -1102,12 +1244,29 @@ impl AccountStore {
                 "invalid username or password".into(),
             ));
         }
-        self.throttle_clear(&throttle_key);
         let name = device_name
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or("Browser session");
         let name = validate_name(name, "device name")?;
+        // Hash verification stays outside the global write lock. Recheck its exact
+        // credential version under that lock before issuing any new session.
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let unchanged: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1 AND password_hash=?2 AND status='active')",
+            params![account_id, hash],
+            |row| row.get(0),
+        ).map_err(store_error)?;
+        if !unchanged {
+            return Err(ApiError::Unauthorized(
+                "invalid username or password".into(),
+            ));
+        }
+        self.throttle_clear(&throttle_key);
         let device_id = self.insert_device(Some(&account_id), &name, None, "approved")?;
         let role: String = self
             .conn
@@ -1133,13 +1292,15 @@ impl AccountStore {
             "login_success",
             &format!("device {device_id}"),
         );
-        self.issued_session(
+        let session = self.issued_session(
             &account_id,
             &device_id,
             "browser",
             scope,
             SESSION_ABSOLUTE_SECONDS,
-        )
+        )?;
+        transaction.commit().map_err(store_error)?;
+        Ok(session)
     }
 
     pub fn authenticate_token(
@@ -1252,6 +1413,237 @@ impl AccountStore {
         })
     }
 
+    fn active_password_hash(&self, principal: &Principal) -> Result<Option<String>, ApiError> {
+        self.conn
+            .query_row(
+                "SELECT a.password_hash FROM accounts a
+             JOIN sessions s ON s.account_id=a.id
+             LEFT JOIN devices d ON d.id=s.device_id
+             WHERE a.id=?1 AND s.id=?2 AND a.status='active'
+               AND s.revoked_at IS NULL AND s.idle_expires_at>?3 AND s.absolute_expires_at>?3
+               AND (s.device_id IS NULL OR d.status='approved')
+               AND (s.kind='browser' OR (s.scope='owner' AND a.role IN ('owner','admin')))",
+                params![principal.account_id, principal.session_id, now_ts()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(store_error)
+    }
+
+    fn reserve_credential_attempt(&self, key: &str) -> Result<(), ApiError> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        self.throttle_check(key, 8, 300)?;
+        self.conn.execute(
+            "INSERT INTO throttle(key,window_start,attempts) VALUES(?1,?2,1)
+             ON CONFLICT(key) DO UPDATE SET
+               attempts=CASE WHEN ?2-throttle.window_start<300 THEN throttle.attempts+1 ELSE 1 END,
+               window_start=CASE WHEN ?2-throttle.window_start<300 THEN throttle.window_start ELSE ?2 END",
+            params![key, now_ts()],
+        ).map_err(store_error)?;
+        transaction.commit().map_err(store_error)
+    }
+
+    pub fn generate_recovery_codes(
+        &self,
+        principal: &Principal,
+        current_password: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        let hash = self
+            .active_password_hash(principal)?
+            .ok_or_else(|| ApiError::Unauthorized("sign in again".into()))?;
+        let throttle = format!("recovery-enroll:{}", principal.account_id);
+        self.reserve_credential_attempt(&throttle)?;
+        if !password_matches(current_password, &hash) {
+            return Err(ApiError::Unauthorized("invalid current password".into()));
+        }
+        let codes: Vec<String> = (0..8).map(|_| random_token("bw_recovery_", 24)).collect();
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        if self.active_password_hash(principal)?.as_deref() != Some(hash.as_str()) {
+            return Err(ApiError::Unauthorized("sign in again".into()));
+        }
+        let now = now_ts();
+        self.conn
+            .execute(
+                "DELETE FROM recovery_codes WHERE account_id=?1",
+                [&principal.account_id],
+            )
+            .map_err(store_error)?;
+        for code in &codes {
+            self.conn
+                .execute(
+                    "INSERT INTO recovery_codes(code_hash,account_id,created_at) VALUES(?1,?2,?3)",
+                    params![hash_hex(code), principal.account_id, now],
+                )
+                .map_err(store_error)?;
+        }
+        self.conn.execute("INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'recovery_codes_rotated','previous recovery codes invalidated',?2)", params![principal.account_id,now]).map_err(store_error)?;
+        self.throttle_clear(&throttle);
+        transaction.commit().map_err(store_error)?;
+        Ok(codes)
+    }
+
+    pub fn recover_password(
+        &self,
+        username: &str,
+        recovery_code: &str,
+        new_password: &str,
+    ) -> Result<(), ApiError> {
+        let denied = || ApiError::Unauthorized("invalid account or recovery code".into());
+        if username.is_empty() || username.len() > 128 || recovery_code.len() > 128 {
+            return Err(denied());
+        }
+        let username = username.trim().to_ascii_lowercase();
+        let throttle = format!("account-recovery:{}", hash_hex(&username));
+        self.reserve_credential_attempt(&throttle)?;
+        let digest = hash_hex(recovery_code.trim());
+        let lookup = || {
+            self.conn.query_row(
+            "SELECT a.id,a.password_hash FROM accounts a JOIN recovery_codes r ON r.account_id=a.id
+             WHERE lower(a.username)=?1 AND r.code_hash=?2 AND a.status='active'",
+            params![username,digest], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)),
+        ).optional().map_err(store_error)
+        };
+        let (account_id, old_hash) = lookup()?.ok_or_else(denied)?;
+        validate_password(new_password)?;
+        if password_matches(new_password, &old_hash) {
+            return Err(ApiError::BadRequest(
+                "new password must differ from the current password".into(),
+            ));
+        }
+        let new_hash = password_hash(new_password)?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        if lookup()?.as_ref() != Some(&(account_id.clone(), old_hash)) {
+            return Err(denied());
+        }
+        let now = now_ts();
+        self.conn
+            .execute(
+                "UPDATE accounts SET password_hash=?1,updated_at=?2 WHERE id=?3",
+                params![new_hash, now, account_id],
+            )
+            .map_err(store_error)?;
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at=?1 WHERE account_id=?2 AND revoked_at IS NULL",
+                params![now, account_id],
+            )
+            .map_err(store_error)?;
+        self.conn.execute("UPDATE device_requests SET status='denied' WHERE account_id=?1 AND status IN ('pending','approved')",[&account_id]).map_err(store_error)?;
+        // A recovered bundle is retired in full; sign in and save a fresh bundle.
+        self.conn
+            .execute(
+                "DELETE FROM recovery_codes WHERE account_id=?1",
+                [&account_id],
+            )
+            .map_err(store_error)?;
+        self.conn.execute("INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'password_recovered','all sessions, approvals and recovery codes invalidated',?2)",params![account_id,now]).map_err(store_error)?;
+        self.throttle_clear(&throttle);
+        transaction.commit().map_err(store_error)
+    }
+
+    pub fn change_password(
+        &self,
+        principal: &Principal,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), ApiError> {
+        if principal.session_kind == "legacy"
+            || !(principal.session_kind == "browser" || principal.can_manage_access())
+        {
+            return Err(ApiError::Forbidden(
+                "account browser or owner session required to change password".into(),
+            ));
+        }
+        validate_password(new_password)?;
+        if current_password == new_password {
+            return Err(ApiError::BadRequest(
+                "new password must differ from the current password".into(),
+            ));
+        }
+        let throttle_key = format!("password-change:{}", principal.account_id);
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        self.throttle_check(&throttle_key, 8, 300)?;
+        let hash = self
+            .active_password_hash(principal)?
+            .ok_or_else(|| ApiError::Unauthorized("sign in again to change password".into()))?;
+        // Reserve a rate-limit attempt atomically before doing expensive hashing.
+        let now = now_ts();
+        self.conn.execute(
+            "INSERT INTO throttle(key,window_start,attempts) VALUES(?1,?2,1)
+             ON CONFLICT(key) DO UPDATE SET
+               attempts=CASE WHEN ?2-throttle.window_start<300 THEN throttle.attempts+1 ELSE 1 END,
+               window_start=CASE WHEN ?2-throttle.window_start<300 THEN throttle.window_start ELSE ?2 END",
+            params![throttle_key, now],
+        ).map_err(store_error)?;
+        transaction.commit().map_err(store_error)?;
+        if !password_matches(current_password, &hash) {
+            self.record_event(
+                Some(&principal.account_id),
+                "password_change_failed",
+                "invalid current password",
+            );
+            return Err(ApiError::Unauthorized("invalid current password".into()));
+        }
+        let new_hash = password_hash(new_password)?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        if self.active_password_hash(principal)?.as_deref() != Some(hash.as_str()) {
+            return Err(ApiError::Unauthorized(
+                "sign in again to change password".into(),
+            ));
+        }
+        let now = now_ts();
+        self.conn
+            .execute(
+                "UPDATE accounts SET password_hash=?1,updated_at=?2 WHERE id=?3",
+                params![new_hash, now, principal.account_id],
+            )
+            .map_err(store_error)?;
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at=?1 WHERE account_id=?2 AND revoked_at IS NULL",
+                params![now, principal.account_id],
+            )
+            .map_err(store_error)?;
+        // An approval granted before the password change must not mint a new session afterward.
+        self.conn.execute(
+            "UPDATE device_requests SET status='denied' WHERE account_id=?1 AND status IN ('pending','approved')",
+            [&principal.account_id],
+        ).map_err(store_error)?;
+        self.conn
+            .execute(
+                "DELETE FROM recovery_codes WHERE account_id=?1",
+                [&principal.account_id],
+            )
+            .map_err(store_error)?;
+        self.conn.execute(
+            "INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'password_changed','all sessions revoked',?2)",
+            params![principal.account_id, now],
+        ).map_err(store_error)?;
+        self.throttle_clear(&throttle_key);
+        transaction.commit().map_err(store_error)?;
+        Ok(())
+    }
+
     pub fn logout(&self, principal: &Principal) -> Result<(), ApiError> {
         self.conn
             .execute(
@@ -1268,18 +1660,55 @@ impl AccountStore {
     }
 
     pub fn logout_all(&self, principal: &Principal) -> Result<(), ApiError> {
+        if principal.session_kind == "legacy"
+            || !(principal.can_manage_access() || principal.session_kind == "browser")
+        {
+            return Err(ApiError::Forbidden(
+                "account browser or owner session required".into(),
+            ));
+        }
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let now = now_ts();
+        let active: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN accounts a ON a.id=s.account_id
+             LEFT JOIN devices d ON d.id=s.device_id
+             WHERE s.id=?1 AND a.id=?2 AND a.status='active' AND s.revoked_at IS NULL
+               AND s.idle_expires_at>?3 AND s.absolute_expires_at>?3
+               AND s.kind=?4 AND s.scope=?5 AND (s.device_id IS NULL OR d.status='approved'))",
+                params![
+                    principal.session_id,
+                    principal.account_id,
+                    now,
+                    principal.session_kind,
+                    principal.scope
+                ],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if !active {
+            return Err(ApiError::Unauthorized("sign in again".into()));
+        }
         self.conn
             .execute(
                 "UPDATE sessions SET revoked_at=?1 WHERE account_id=?2 AND revoked_at IS NULL",
-                params![now_ts(), principal.account_id],
+                params![now, principal.account_id],
             )
             .map_err(store_error)?;
-        self.record_event(
-            Some(&principal.account_id),
-            "logout_all",
-            "all sessions revoked",
-        );
-        Ok(())
+        self.conn.execute(
+            "UPDATE device_requests SET status='denied' WHERE account_id=?1 AND status IN ('pending','approved')",
+            [&principal.account_id],
+        ).map_err(store_error)?;
+        self.conn.execute(
+            "INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'logout_all','all sessions and unexchanged approvals invalidated',?2)",
+            params![principal.account_id, now],
+        ).map_err(store_error)?;
+        transaction.commit().map_err(store_error)
     }
 
     pub fn list_devices(&self, principal: &Principal) -> Result<Vec<DeviceView>, ApiError> {
@@ -1319,10 +1748,14 @@ impl AccountStore {
         device_id: &str,
         name: &str,
     ) -> Result<DeviceView, ApiError> {
-        if !principal.can_manage_access() {
-            return Err(ApiError::Forbidden("owner access required".into()));
-        }
         let name = validate_name(name, "device name")?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let now = now_ts();
+        self.management_role(principal, now)?;
         let changed = self
             .conn
             .execute(
@@ -1333,12 +1766,13 @@ impl AccountStore {
         if changed == 0 {
             return Err(ApiError::NotFound("device not found".into()));
         }
-        self.record_event(
-            Some(&principal.account_id),
-            "device_renamed",
-            &format!("device {device_id}"),
-        );
-        self.device_by_id(device_id)
+        self.conn.execute(
+            "INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'device_renamed',?2,?3)",
+            params![principal.account_id, format!("device {device_id}"), now],
+        ).map_err(store_error)?;
+        let device = self.device_by_id(device_id)?;
+        transaction.commit().map_err(store_error)?;
+        Ok(device)
     }
 
     pub fn revoke_device(
@@ -1346,22 +1780,17 @@ impl AccountStore {
         principal: &Principal,
         device_id: &str,
     ) -> Result<DeviceView, ApiError> {
-        if !principal.can_manage_access() {
-            return Err(ApiError::Forbidden("owner access required".into()));
-        }
-        let owned: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT account_id FROM devices WHERE id=?1",
-                [device_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(store_error)?;
-        if owned.as_deref() != Some(principal.account_id.as_str()) {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let now = now_ts();
+        self.management_role(principal, now)?;
+        let device = self.device_by_id(device_id)?;
+        if device.account_id.as_deref() != Some(principal.account_id.as_str()) {
             return Err(ApiError::NotFound("device not found".into()));
         }
-        let now = now_ts();
         self.conn
             .execute(
                 "UPDATE devices SET status='revoked', revoked_at=?1 WHERE id=?2",
@@ -1374,12 +1803,68 @@ impl AccountStore {
                 params![now, device_id],
             )
             .map_err(store_error)?;
-        self.record_event(
-            Some(&principal.account_id),
-            "device_revoked",
-            &format!("device {device_id}"),
-        );
-        self.device_by_id(device_id)
+        self.conn.execute(
+            "UPDATE device_requests SET status='denied' WHERE device_id=?1 AND status IN ('pending','approved')",
+            [device_id],
+        ).map_err(store_error)?;
+        self.conn.execute(
+            "INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'device_revoked',?2,?3)",
+            params![principal.account_id, format!("device {device_id}"), now],
+        ).map_err(store_error)?;
+        let device = self.device_by_id(device_id)?;
+        transaction.commit().map_err(store_error)?;
+        Ok(device)
+    }
+
+    pub fn revoke_other_devices(&self, principal: &Principal) -> Result<usize, ApiError> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let now = now_ts();
+        self.management_role(principal, now)?;
+        // Derive the retained device from the live session, never from a request body.
+        let keep: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT device_id FROM sessions WHERE id=?1 AND account_id=?2",
+                params![principal.session_id, principal.account_id],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        let keep =
+            keep.ok_or_else(|| ApiError::Forbidden("registered device session required".into()))?;
+        let count = self
+            .conn
+            .execute(
+                "UPDATE devices SET status='revoked',revoked_at=?1
+             WHERE account_id=?2 AND id<>?3 AND status<>'revoked'",
+                params![now, principal.account_id, keep],
+            )
+            .map_err(store_error)?;
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at=?1 WHERE account_id=?2 AND revoked_at IS NULL
+             AND (device_id IS NULL OR device_id<>?3)",
+                params![now, principal.account_id, keep],
+            )
+            .map_err(store_error)?;
+        self.conn
+            .execute(
+                "UPDATE device_requests SET status='denied' WHERE account_id=?1 AND device_id<>?2
+             AND status IN ('pending','approved')",
+                params![principal.account_id, keep],
+            )
+            .map_err(store_error)?;
+        if count > 0 {
+            self.conn.execute(
+                "INSERT INTO security_events(account_id,event,detail,timestamp) VALUES(?1,'other_devices_revoked',?2,?3)",
+                params![principal.account_id, format!("revoked {count} other devices"), now],
+            ).map_err(store_error)?;
+        }
+        transaction.commit().map_err(store_error)?;
+        Ok(count)
     }
 
     pub fn request_device(
@@ -1478,6 +1963,29 @@ impl AccountStore {
             ));
         }
         let throttle_key = format!("approve:{}", principal.account_id);
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let active: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN accounts a ON a.id=s.account_id
+             LEFT JOIN devices d ON d.id=s.device_id
+             WHERE s.id=?1 AND s.account_id=?2 AND s.revoked_at IS NULL
+               AND s.idle_expires_at>?3 AND s.absolute_expires_at>?3
+               AND a.status='active' AND a.role IN ('owner','admin') AND s.scope='owner'
+               AND (s.device_id IS NULL OR d.status='approved'))",
+                params![principal.session_id, principal.account_id, now_ts()],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if !active {
+            return Err(ApiError::Unauthorized(
+                "sign in again to approve devices".into(),
+            ));
+        }
         self.throttle_check(&throttle_key, 20, 300)?;
         let code = user_code.trim().to_ascii_uppercase();
         let row: Option<(String, String, String, i64, String)> = self
@@ -1501,6 +2009,7 @@ impl AccountStore {
             .map_err(store_error)?;
         let Some((request_id, device_id, status, expires_at, name)) = row else {
             self.throttle_fail(&throttle_key);
+            transaction.commit().map_err(store_error)?;
             return Err(ApiError::NotFound("unknown or expired device code".into()));
         };
         if status != "pending" || now_ts() >= expires_at {
@@ -1510,6 +2019,7 @@ impl AccountStore {
                     [&request_id],
                 );
             }
+            transaction.commit().map_err(store_error)?;
             return Err(ApiError::Conflict(
                 "device request is expired or already decided".into(),
             ));
@@ -1553,7 +2063,9 @@ impl AccountStore {
             );
         }
         self.throttle_clear(&throttle_key);
-        self.device_by_id(&device_id)
+        let device = self.device_by_id(&device_id)?;
+        transaction.commit().map_err(store_error)?;
+        Ok(device)
     }
 
     pub fn device_token(
@@ -1621,6 +2133,27 @@ impl AccountStore {
         }
         let account_id = account_id
             .ok_or_else(|| ApiError::Unauthorized("device is not linked to an account".into()))?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(store_error)?;
+        let active: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM device_requests r
+             JOIN devices d ON d.id=r.device_id JOIN accounts a ON a.id=r.account_id
+             WHERE r.request_id=?1 AND r.status='approved' AND r.expires_at>?2
+               AND d.status='approved' AND a.status='active')",
+                params![request_id, now_ts()],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if !active {
+            return Err(ApiError::Forbidden(
+                "device approval is no longer valid".into(),
+            ));
+        }
         let session = self.issued_session(
             &account_id,
             &device_id,
@@ -1639,6 +2172,7 @@ impl AccountStore {
             "device_token_issued",
             &format!("device {device_id}"),
         );
+        transaction.commit().map_err(store_error)?;
         Ok(DeviceTokenOutcome {
             status: "approved".into(),
             expires_at: session.expires_at.clone(),
@@ -2007,6 +2541,105 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn creation_owner(store: &mut AccountStore) -> IssuedSession {
+        store
+            .insert_account_row("owner", None, None, "owner-password-for-test", "owner")
+            .expect("create owner fixture");
+        store
+            .login("owner", "owner-password-for-test", None)
+            .expect("sign in owner fixture")
+    }
+
+    #[test]
+    fn account_creation_revalidates_live_actor_and_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AccountStore::open(dir.path()).unwrap();
+        let owner = creation_owner(&mut store);
+        let principal = &owner.principal;
+        // These mutations model revocation committed after authentication but before creation.
+        for invalidate in [
+            "UPDATE accounts SET status='disabled' WHERE username='owner'",
+            "UPDATE accounts SET role='member' WHERE username='owner'",
+            "UPDATE sessions SET revoked_at=1",
+            "UPDATE sessions SET scope='read_only'",
+            "UPDATE sessions SET idle_expires_at=1",
+            "UPDATE sessions SET absolute_expires_at=1",
+            "UPDATE devices SET status='revoked'",
+        ] {
+            store.conn.execute_batch(invalidate).unwrap();
+            assert!(matches!(
+                store.create_account(principal, "blocked", None, "new-member-password", None),
+                Err(ApiError::Unauthorized(_))
+            ), "stale actor accepted: {invalidate}");
+            let count: i64 = store.conn.query_row(
+                "SELECT COUNT(*) FROM accounts WHERE username='blocked'", [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 0);
+            store.conn.execute("UPDATE accounts SET status='active',role='owner'", []).unwrap();
+            store.conn.execute(
+                "UPDATE sessions SET revoked_at=NULL,scope='owner',idle_expires_at=?1,absolute_expires_at=?1",
+                [now_ts() + 3600],
+            ).unwrap();
+            store.conn.execute("UPDATE devices SET status='approved'", []).unwrap();
+        }
+        let mut legacy = principal.clone();
+        legacy.session_kind = "legacy".into();
+        assert!(matches!(store.create_account(
+            &legacy, "blocked", None, "new-member-password", None,
+        ), Err(ApiError::Forbidden(_))));
+        store.create_account(principal, "allowed", None, "new-member-password", None).unwrap();
+    }
+
+    #[test]
+    fn account_creation_uses_current_role_not_cached_owner_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AccountStore::open(dir.path()).unwrap();
+        let owner = creation_owner(&mut store);
+        store.conn.execute("UPDATE accounts SET role='admin' WHERE id=?1", [&owner.account.id]).unwrap();
+        for role in ["owner", "admin"] {
+            assert!(matches!(store.create_account(
+                &owner.principal, "blocked", None, "new-member-password", Some(role),
+            ), Err(ApiError::Forbidden(_))));
+        }
+        let member = store.create_account(
+            &owner.principal, "teammate", None, "new-member-password", None,
+        ).unwrap();
+        assert_eq!(member.role, "member");
+        assert!(store.login("teammate", "new-member-password", None).is_ok());
+    }
+
+    #[test]
+    fn account_creation_rolls_back_when_audit_insert_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AccountStore::open(dir.path()).unwrap();
+        let owner = creation_owner(&mut store);
+        store.conn.execute_batch(
+            "CREATE TRIGGER fail_creation_audit BEFORE INSERT ON security_events
+             WHEN NEW.event='account_created' BEGIN SELECT RAISE(ABORT,'test audit failure'); END;",
+        ).unwrap();
+        assert!(matches!(store.create_account(
+            &owner.principal, "teammate", None, "new-member-password", None,
+        ), Err(ApiError::Internal(_))));
+        let count: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM accounts WHERE username='teammate'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 0, "unaudited account must not survive");
+        store.conn.execute_batch("DROP TRIGGER fail_creation_audit").unwrap();
+        let created = store.create_account(
+            &owner.principal, "teammate", None, "new-member-password", None,
+        ).unwrap();
+        drop(store);
+        let reopened = AccountStore::open(dir.path()).unwrap();
+        let (count, detail): (i64, String) = reopened.conn.query_row(
+            "SELECT COUNT(*),detail FROM security_events WHERE event='account_created' AND account_id=?1",
+            [&created.id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(count, 1);
+        assert!(detail.contains(&owner.account.id));
+        assert!(!detail.contains("new-member-password"));
+        assert!(reopened.account_by_id(&created.id).is_ok());
+    }
 
     #[test]
     fn argon2id_hashes_and_verifies_passwords() {

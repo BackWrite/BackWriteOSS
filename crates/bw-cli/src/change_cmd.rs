@@ -9,7 +9,8 @@ use bw_git::{
     run_release_checks, AuthorType, ChangeEngineConfig, CreateReleaseRequest, DefaultDiffEngine,
     DiffEngine, DryRunRollbackCheck, ExternalPostgresPromoter, HistoryFilter, LocalSqlitePromoter,
     LockRiskCheck, PiiPolicyCheck, ReleaseCheck, ReleaseState, ReleasesConfig,
-    SaveChangesetRequest, ShadowQueryCheck, SqlFileCaptureOpts, SqliteIntrospector, VendorPromoter,
+    SaveChangesetRequest, ShadowQueryCheck, ShadowQueryShape, SqlFileCaptureOpts,
+    SqliteIntrospector, VendorPromoter,
 };
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
@@ -220,6 +221,9 @@ pub enum ReleaseCommands {
         /// PostgreSQL schema namespace for `--target-uri` checks.
         #[arg(long, default_value = "public")]
         schema: String,
+        /// Representative single-statement query to replay on an isolated migrated clone (repeatable).
+        #[arg(long)]
+        shadow_query: Vec<String>,
     },
     /// Attach a review comment to a release proposal.
     Comment {
@@ -680,7 +684,22 @@ pub async fn handle_release(bw_home: &Path, action: ReleaseCommands, json: bool)
             target_db,
             target_uri,
             schema,
+            shadow_query,
         } => {
+            if target_db.is_some() == target_uri.is_some() {
+                anyhow::bail!("specify exactly one of --target-db or --target-uri");
+            }
+            if shadow_query.is_empty() {
+                anyhow::bail!("at least one representative --shadow-query is required; skipped replay cannot authorize promotion");
+            }
+            let queries: Vec<ShadowQueryShape> = shadow_query
+                .into_iter()
+                .enumerate()
+                .map(|(index, sql)| ShadowQueryShape {
+                    name: format!("query-{}", index + 1),
+                    sql,
+                })
+                .collect();
             let rel = releases.get_release(&id)?;
             let cs = store.changesets().inspect(&rel.changeset_id)?;
             let policy = Arc::new(bw_gateway::GatewayPolicyEngine::default());
@@ -704,13 +723,16 @@ pub async fn handle_release(bw_home: &Path, action: ReleaseCommands, json: bool)
                 )));
                 checks.push(Box::new(ShadowQueryCheck::for_sqlite_file(
                     db_path,
-                    Vec::new(),
+                    queries.clone(),
                 )));
             } else if let Some(ref uri) = target_uri {
                 checks.push(Box::new(DryRunRollbackCheck::for_postgres(
                     uri, &schema, true,
                 )));
-                checks.push(Box::new(ShadowQueryCheck::for_postgres(uri, Vec::new())));
+                checks.push(Box::new(ShadowQueryCheck::for_postgres(
+                    uri,
+                    queries.clone(),
+                )));
             }
             let updated = run_release_checks(
                 &releases,
@@ -721,6 +743,7 @@ pub async fn handle_release(bw_home: &Path, action: ReleaseCommands, json: bool)
                 &checks,
             )
             .await?;
+            let ready = updated.state == ReleaseState::Ready;
             if json {
                 println!("{}", serde_json::to_string_pretty(&updated)?);
             } else {
@@ -729,6 +752,9 @@ pub async fn handle_release(bw_home: &Path, action: ReleaseCommands, json: bool)
                     updated.release_id,
                     updated.state.as_str()
                 );
+            }
+            if !ready {
+                anyhow::bail!("release checks did not pass; promotion is blocked");
             }
         }
         ReleaseCommands::Comment {

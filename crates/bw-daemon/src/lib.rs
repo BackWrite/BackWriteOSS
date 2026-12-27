@@ -730,12 +730,26 @@ fn routes() -> Router<DaemonState> {
             delete(auth_routes::auth_delete_account),
         )
         .route("/v1/auth/logout", post(auth_routes::auth_logout))
+        .route(
+            "/v1/auth/accounts/{id}/status",
+            post(auth_routes::auth_account_status),
+        )
         .route("/v1/auth/logout-all", post(auth_routes::auth_logout_all))
+        .route("/v1/auth/password", post(auth_routes::auth_change_password))
+        .route(
+            "/v1/auth/recovery-codes",
+            post(auth_routes::auth_recovery_codes),
+        )
+        .route("/v1/auth/recover", post(auth_routes::auth_recover))
         .route(
             "/v1/auth/security-events",
             get(auth_routes::auth_security_events),
         )
         .route("/v1/auth/devices", get(auth_routes::auth_list_devices))
+        .route(
+            "/v1/auth/devices/revoke-others",
+            post(auth_routes::auth_revoke_other_devices),
+        )
         .route(
             "/v1/auth/devices/request",
             post(auth_routes::auth_device_request),
@@ -925,6 +939,19 @@ fn routes() -> Router<DaemonState> {
         )
         .route("/v1/policies/check", post(gateway_routes::check_policy))
         .route("/v1/gateway/audit", get(gateway_routes::tail_gateway_audit))
+        .route("/v1/gateway/revoke", post(gateway_routes::gateway_revoke))
+        .route(
+            "/v1/gateway/approvals",
+            get(gateway_routes::list_hitl_approvals),
+        )
+        .route(
+            "/v1/gateway/approvals/{id}/approve",
+            post(gateway_routes::approve_hitl_request),
+        )
+        .route(
+            "/v1/gateway/approvals/{id}/reject",
+            post(gateway_routes::reject_hitl_request),
+        )
         .route("/v1/audit/ws", get(gateway_routes::ws_audit_traces))
         .route(
             "/v1/changes/pending",

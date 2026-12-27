@@ -9,6 +9,7 @@ mod account_cmd;
 mod backup_cmd;
 mod cdc_cmd;
 mod change_cmd;
+mod connect_cmd;
 mod cow_cmd;
 mod gateway_cmd;
 mod gateway_control;
@@ -36,8 +37,8 @@ use cow_cmd::{
     ImportCommands, QuiesceIntentCommands, ReconstructCommands,
 };
 use gateway_cmd::{
-    handle_audit, handle_gateway, handle_policy, handle_token, AuditCommands, GatewayCommands,
-    PolicyCommands, TokenCommands,
+    handle_approval, handle_audit, handle_gateway, handle_policy, handle_revoke, handle_token,
+    ApprovalCommands, AuditCommands, GatewayCommands, PolicyCommands, RevokeArgs, TokenCommands,
 };
 use harness_cmd::{handle_harness, HarnessCommands};
 use multiplayer_cmd::{handle_multiplayer, MultiplayerCommands};
@@ -60,6 +61,31 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Bridge a configured gateway alias through verified TLS onto IPv4 loopback.
+    Connect(connect_cmd::ConnectArgs),
+    /// Generate zero-password virtual connection URIs (`raw|env|docker-compose|mcp|prisma|drizzle|sqlalchemy|gha`).
+    Uri(connect_cmd::UriArgs),
+    /// Start an OIDC/PKCE (`S256`) login flow for authoritative developer identity.
+    Login(connect_cmd::LoginArgs),
+    /// Scaffold a zero-secret Backwrite workspace (`backwrite.toml` + `connectivity.toml`).
+    Init(connect_cmd::InitArgs),
+    /// Check or start the local Backwrite control plane.
+    Up(connect_cmd::UpArgs),
+    /// Compare schema and data deltas between two branches.
+    Diff(connect_cmd::DiffArgs),
+    /// HITL-gated promotion of a verified migration onto a target branch.
+    Promote(connect_cmd::PromoteArgs),
+    /// Analyze a multi-engine EXPLAIN JSON/text plan for blast-radius and cost regressions.
+    Explain(connect_cmd::ExplainArgs),
+    /// AST-backed zero-downtime migration lock linter & down-migration generator.
+    LintLocks(connect_cmd::LintLocksArgs),
+    /// Generate deterministic zero-PII fintech branch seed fixtures.
+    Seed(connect_cmd::SeedArgs),
+    /// Advanced Engine System — list, inspect, and test all 26 supported database engines.
+    Engines {
+        #[command(subcommand)]
+        action: connect_cmd::EnginesCommands,
+    },
     /// Create, verify and restore zstd backups.
     Backup {
         #[command(subcommand)]
@@ -161,6 +187,15 @@ enum Commands {
     Audit {
         #[command(subcommand)]
         action: AuditCommands,
+    },
+
+    /// Instant kill-switch revoking tokens, agents, tunnels, or all live proxy sockets.
+    Revoke(RevokeArgs),
+
+    /// Inspect, approve, or reject held wire-level HITL approval requests.
+    Approval {
+        #[command(subcommand)]
+        action: ApprovalCommands,
     },
 
     /// Capture, inspect, compare, and save immutable SHA-256 database changesets.
@@ -453,6 +488,17 @@ async fn run(cli: Cli) -> Result<()> {
     });
 
     match command {
+        Commands::Connect(args) => connect_cmd::run(mgr.home(), args, cli.json).await?,
+        Commands::Uri(args) => connect_cmd::run_uri(mgr.home(), args, cli.json)?,
+        Commands::Login(args) => connect_cmd::run_login(args, cli.json)?,
+        Commands::Init(args) => connect_cmd::run_init(args, cli.json)?,
+        Commands::Up(args) => connect_cmd::run_up(args, cli.json).await?,
+        Commands::Diff(args) => connect_cmd::run_diff(args, cli.json)?,
+        Commands::Promote(args) => connect_cmd::run_promote(args, cli.json)?,
+        Commands::Explain(args) => connect_cmd::run_explain(args, cli.json)?,
+        Commands::LintLocks(args) => connect_cmd::run_lint_locks(args, cli.json)?,
+        Commands::Seed(args) => connect_cmd::run_seed(args)?,
+        Commands::Engines { action } => connect_cmd::run_engines(action, cli.json)?,
         Commands::Trust { action } => trust_cmd::run(action)?,
         Commands::Engine { action } => match action {
             EngineCommands::Catalog { engine } => {
@@ -823,6 +869,12 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Audit { action } => {
             handle_audit(mgr.home(), action, cli.json)?;
+        }
+        Commands::Revoke(args) => {
+            handle_revoke(mgr.home(), args, cli.json)?;
+        }
+        Commands::Approval { action } => {
+            handle_approval(mgr.home(), action, cli.json)?;
         }
         Commands::Change { action } => {
             handle_change(mgr.home(), action, cli.json)?;

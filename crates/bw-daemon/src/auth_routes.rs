@@ -41,6 +41,27 @@ pub(crate) struct LoginPayload {
     device_name: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangePasswordPayload {
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveryEnrollPayload {
+    current_password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveryPayload {
+    username: String,
+    recovery_code: String,
+    new_password: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct RegisterPayload {
     username: String,
@@ -49,11 +70,18 @@ pub(crate) struct RegisterPayload {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateAccountPayload {
     username: String,
     display_name: Option<String>,
     password: String,
     role: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountStatusPayload {
+    status: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -495,6 +523,25 @@ pub(crate) async fn auth_create_account(
     Ok((StatusCode::CREATED, Json(account)))
 }
 
+pub(crate) async fn auth_account_status(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<AccountStatusPayload>,
+) -> Result<Json<crate::accounts::AccountView>, ApiError> {
+    let context = state.auth_context(&headers)?;
+    if context.principal.session_kind == "legacy" {
+        return Err(ApiError::Forbidden(
+            "account owner or admin session required".into(),
+        ));
+    }
+    Ok(Json(state.accounts_store()?.set_account_status(
+        &context.principal,
+        &id,
+        &payload.status,
+    )?))
+}
+
 pub(crate) async fn auth_delete_account(
     State(state): State<DaemonState>,
     headers: HeaderMap,
@@ -504,6 +551,61 @@ pub(crate) async fn auth_delete_account(
     let mut store = state.accounts_store()?;
     let account = store.delete_account(&context.principal, &id)?;
     Ok(Json(account))
+}
+
+pub(crate) async fn auth_change_password(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<ChangePasswordPayload>,
+) -> Result<Response, ApiError> {
+    let context = state.auth_context(&headers)?;
+    state.accounts_store()?.change_password(
+        &context.principal,
+        &payload.current_password,
+        &payload.new_password,
+    )?;
+    let mut response =
+        Json(json!({ "status": "ok", "reauthentication_required": true })).into_response();
+    clear_session_cookie(&mut response);
+    Ok(response)
+}
+
+pub(crate) async fn auth_recovery_codes(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<RecoveryEnrollPayload>,
+) -> Result<Response, ApiError> {
+    let context = state.auth_context(&headers)?;
+    let codes = state
+        .accounts_store()?
+        .generate_recovery_codes(&context.principal, &payload.current_password)?;
+    let mut response =
+        Json(json!({"codes":codes,"shown_once":true,"previous_codes_invalidated":true}))
+            .into_response();
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+pub(crate) async fn auth_recover(
+    State(state): State<DaemonState>,
+    Json(payload): Json<RecoveryPayload>,
+) -> Result<Response, ApiError> {
+    state.accounts_store()?.recover_password(
+        &payload.username,
+        &payload.recovery_code,
+        &payload.new_password,
+    )?;
+    let mut response = Json(
+        json!({"status":"ok","reauthentication_required":true,"recovery_codes_invalidated":true}),
+    )
+    .into_response();
+    clear_session_cookie(&mut response);
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 pub(crate) async fn auth_logout(
@@ -655,6 +757,17 @@ pub(crate) async fn auth_rename_device(
     )?))
 }
 
+pub(crate) async fn auth_revoke_other_devices(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let context = state.auth_context(&headers)?;
+    let count = state
+        .accounts_store()?
+        .revoke_other_devices(&context.principal)?;
+    Ok(Json(json!({"status":"ok", "revoked_devices":count})))
+}
+
 pub(crate) async fn auth_revoke_device(
     State(state): State<DaemonState>,
     headers: HeaderMap,
@@ -719,6 +832,7 @@ fn public_proxy_auth_path(path: &str) -> bool {
             | "/v1/auth/setup"
             | "/v1/auth/register"
             | "/v1/auth/login"
+            | "/v1/auth/recover"
             | "/v1/auth/devices/request"
             | "/v1/auth/devices/token"
     )
