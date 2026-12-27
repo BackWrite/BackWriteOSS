@@ -78,6 +78,33 @@ pub enum AccountCommands {
     },
     /// End this device session and remove saved credentials.
     Logout,
+    /// Revoke every account session and unexchanged device approval.
+    LogoutAll,
+    /// Enable a local account (owner/admin role restrictions apply).
+    Enable { account: String },
+    /// Disable a local account and revoke its sessions.
+    Disable { account: String },
+    /// Permanently delete another local account and its access records.
+    Delete { account: String },
+    /// Rotate recovery codes after password reauthentication; displayed once.
+    RecoveryCodes {
+        /// Current password (or set BACKWRITE_ACCOUNT_PASSWORD).
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Reset a forgotten password using a pre-enrolled code. No active session required.
+    Recover {
+        #[arg(long, default_value = "http://127.0.0.1:7432")]
+        daemon: String,
+        #[arg(long)]
+        username: String,
+        /// Private file containing one recovery code; never pass codes in command-line arguments.
+        #[arg(long)]
+        recovery_code_file: PathBuf,
+        /// New password (or set BACKWRITE_ACCOUNT_PASSWORD).
+        #[arg(long)]
+        password: Option<String>,
+    },
     /// Create another local account (owner/admin only).
     Create {
         #[arg(long)]
@@ -119,6 +146,8 @@ pub enum DeviceCommands {
     Rename { device_id: String, name: String },
     /// Revoke a registered device and invalidate its sessions immediately.
     Revoke { device_id: String },
+    /// Revoke all other devices, retaining the current registered device.
+    RevokeOthers,
 }
 
 #[derive(Subcommand, Debug)]
@@ -173,10 +202,26 @@ struct DaemonClient {
 impl DaemonClient {
     fn new(base: &str) -> Result<Self> {
         let base = base.trim().trim_end_matches('/').to_string();
-        if !(base.starts_with("http://") || base.starts_with("https://")) {
-            bail!("daemon URL must start with http:// or https://");
+        let url = reqwest::Url::parse(&base).context("invalid daemon URL")?;
+        let loopback = url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if !matches!(url.scheme(), "http" | "https") || (url.scheme() == "http" && !loopback) {
+            bail!("account credentials require HTTPS except on localhost/loopback");
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("daemon URL must not contain credentials, a query or a fragment");
         }
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(Duration::from_secs(30))
             .build()
@@ -635,14 +680,14 @@ async fn run_status(home: &Path, json_output: bool, daemon: Option<String>) -> R
 async fn run_logout(home: &Path, json_output: bool) -> Result<()> {
     let credentials = require_credentials(home)?;
     let client = DaemonClient::new(&credentials.daemon_url)?;
-    let _ = client
+    client
         .request(
             reqwest::Method::POST,
             "/v1/auth/logout",
             Some(&credentials.token),
             Some(json!({})),
         )
-        .await;
+        .await?;
     let path = credentials_path(home)?;
     let _ = fs::remove_file(&path);
     if json_output {
@@ -727,10 +772,141 @@ async fn run_list_accounts(home: &Path, json_output: bool) -> Result<()> {
     Ok(())
 }
 
+fn account_control_path(account: &str) -> Result<String> {
+    let account = account.trim();
+    if account.is_empty()
+        || matches!(account, "." | "..")
+        || account.len() > 128
+        || !account
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        bail!("expected an account ID or username, not a URL or path");
+    }
+    Ok(format!("/v1/auth/accounts/{account}"))
+}
+
+async fn run_account_control(
+    home: &Path,
+    json_output: bool,
+    account: String,
+    status: Option<&str>,
+) -> Result<()> {
+    let credentials = require_credentials(home)?;
+    let client = DaemonClient::new(&credentials.daemon_url)?;
+    let mut path = account_control_path(&account)?;
+    let (method, body) = if let Some(status) = status {
+        path.push_str("/status");
+        (reqwest::Method::POST, Some(json!({"status":status})))
+    } else {
+        (reqwest::Method::DELETE, None)
+    };
+    let value = client
+        .request(method, &path, Some(&credentials.token), body)
+        .await?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("{}", human_value(&value));
+    }
+    Ok(())
+}
+
+async fn run_recovery_codes(
+    home: &Path,
+    json_output: bool,
+    password: Option<String>,
+) -> Result<()> {
+    let credentials = require_credentials(home)?;
+    let client = DaemonClient::new(&credentials.daemon_url)?;
+    let response = client
+        .request(
+            reqwest::Method::POST,
+            "/v1/auth/recovery-codes",
+            Some(&credentials.token),
+            Some(json!({"current_password":password_from_arg(password)?})),
+        )
+        .await?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        println!("Save these recovery codes privately; they are displayed once. Previous codes are invalid.");
+        for code in response["codes"]
+            .as_array()
+            .context("missing recovery codes")?
+        {
+            println!("{}", code.as_str().context("invalid recovery code")?);
+        }
+    }
+    Ok(())
+}
+
+async fn run_recover(
+    json_output: bool,
+    daemon: String,
+    username: String,
+    recovery_code_file: PathBuf,
+    password: Option<String>,
+) -> Result<()> {
+    let file = fs::File::open(&recovery_code_file).context("open recovery code file")?;
+    let metadata = file.metadata().context("inspect recovery code file")?;
+    if !metadata.is_file() || metadata.len() > 1024 {
+        bail!("expected a small private recovery code file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!("recovery code file must not be accessible to other users (chmod 600)");
+        }
+    }
+    let mut code = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, 1025), &mut code)
+        .context("read recovery code")?;
+    if code.len() > 1024 {
+        bail!("recovery code file is too large");
+    }
+    let client = DaemonClient::new(&daemon)?;
+    let response=client.request(reqwest::Method::POST,"/v1/auth/recover",None,
+        Some(json!({"username":username,"recovery_code":code.trim(),"new_password":password_from_arg(password)?}))).await?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        println!("Password recovered. All sessions, approvals and recovery codes invalidated; sign in and save new codes.");
+    }
+    Ok(())
+}
+
+async fn run_logout_all(home: &Path, json_output: bool) -> Result<()> {
+    let credentials = require_credentials(home)?;
+    let client = DaemonClient::new(&credentials.daemon_url)?;
+    let value = client
+        .request(
+            reqwest::Method::POST,
+            "/v1/auth/logout-all",
+            Some(&credentials.token),
+            Some(json!({})),
+        )
+        .await?;
+    fs::remove_file(credentials_path(home)?)
+        .context("sessions revoked but saved credentials could not be removed")?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("All account sessions and unexchanged approvals invalidated; sign in again.");
+    }
+    Ok(())
+}
+
 async fn run_devices(home: &Path, json_output: bool, action: DeviceCommands) -> Result<()> {
     let credentials = require_credentials(home)?;
     let client = DaemonClient::new(&credentials.daemon_url)?;
     let (method, path, body) = match action {
+        DeviceCommands::RevokeOthers => (
+            reqwest::Method::POST,
+            "/v1/auth/devices/revoke-others".to_string(),
+            Some(json!({})),
+        ),
         DeviceCommands::List => (reqwest::Method::GET, "/v1/auth/devices".to_string(), None),
         DeviceCommands::Pending => (
             reqwest::Method::GET,
@@ -898,6 +1074,25 @@ pub async fn handle_account(home: &Path, json_output: bool, action: AccountComma
         } => run_register(home, json_output, daemon, device_name, wait_seconds).await,
         AccountCommands::Status { daemon } => run_status(home, json_output, daemon).await,
         AccountCommands::Logout => run_logout(home, json_output).await,
+        AccountCommands::RecoveryCodes { password } => {
+            run_recovery_codes(home, json_output, password).await
+        }
+        AccountCommands::Recover {
+            daemon,
+            username,
+            recovery_code_file,
+            password,
+        } => run_recover(json_output, daemon, username, recovery_code_file, password).await,
+        AccountCommands::LogoutAll => run_logout_all(home, json_output).await,
+        AccountCommands::Enable { account } => {
+            run_account_control(home, json_output, account, Some("active")).await
+        }
+        AccountCommands::Disable { account } => {
+            run_account_control(home, json_output, account, Some("disabled")).await
+        }
+        AccountCommands::Delete { account } => {
+            run_account_control(home, json_output, account, None).await
+        }
         AccountCommands::Create {
             username,
             display_name,
@@ -907,5 +1102,57 @@ pub async fn handle_account(home: &Path, json_output: bool, action: AccountComma
         AccountCommands::List => run_list_accounts(home, json_output).await,
         AccountCommands::Devices { action } => run_devices(home, json_output, action).await,
         AccountCommands::Remote { action } => run_remote(home, json_output, action).await,
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn account_transport_requires_https_except_loopback() {
+        for url in [
+            "http://example.com",
+            "http://127.0.0.1.example.com",
+            "http://user:secret@localhost",
+            "https://host/?token=secret",
+            "https://host/#secret",
+            "file:///tmp/daemon",
+        ] {
+            assert!(DaemonClient::new(url).is_err(), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:7432",
+            "http://[::1]:7432",
+            "http://localhost:7432",
+            "https://example.com/proxy/route",
+        ] {
+            assert!(DaemonClient::new(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn account_control_rejects_path_and_query_injection() {
+        for value in [
+            "",
+            ".",
+            "..",
+            "../owner",
+            "a/b",
+            "owner?status=active",
+            "owner#fragment",
+            "%2e%2e",
+            "https://host",
+        ] {
+            assert!(account_control_path(value).is_err(), "{value}");
+        }
+        assert_eq!(
+            account_control_path(" acct-123 ").unwrap(),
+            "/v1/auth/accounts/acct-123"
+        );
+        assert_eq!(
+            account_control_path("User.Name_1").unwrap(),
+            "/v1/auth/accounts/User.Name_1"
+        );
     }
 }

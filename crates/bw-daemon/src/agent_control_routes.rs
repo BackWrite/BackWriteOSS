@@ -1161,6 +1161,8 @@ pub(crate) async fn create_agent(
         }
     })?;
 
+    sync_agent_governance_to_gateway(&state, &name, &req.role_preset, &req.governance);
+
     let providers = if req.providers.is_empty() {
         vec!["claude-code".to_string()]
     } else {
@@ -1299,6 +1301,7 @@ pub(crate) async fn update_agent(
             params![agent.id],
         );
     }
+    sync_agent_governance_to_gateway(&state, &agent.name, &agent.role_preset, &agent.governance);
 
     if let Ok(cow) = state.open_cow() {
         state.record_audit_event(
@@ -1327,6 +1330,7 @@ pub(crate) async fn delete_agent(
         .ok_or_else(|| err_not_found(format!("Agent '{id}' not found.")))?;
     conn.execute("DELETE FROM agents WHERE id=?1", params![id])
         .map_err(|e| err_internal(format!("delete agent: {e}")))?;
+    remove_agent_governance_from_gateway(&state, &agent.name);
     if let Ok(cow) = state.open_cow() {
         state.record_audit_event(
             &cow,
@@ -2129,6 +2133,83 @@ pub(crate) async fn mcp_get_checklist(
         "required_controls": task.required_controls,
         "checklist": task.checklist,
     })))
+}
+
+/// Syncs an agent's persisted [`AgentGovernance`] (`allowed_schemas`, `allowed_tables`,
+/// `blocked_tables`) directly into the live `bw-gateway` [`bw_gateway::GatewayPolicyEngine`]
+/// so wire-level queries enforce the exact governance rules configured for the agent.
+fn sync_agent_governance_to_gateway(
+    state: &crate::DaemonState,
+    agent_name: &str,
+    role_preset: &str,
+    gov: &AgentGovernance,
+) {
+    use bw_gateway::PolicyEvaluator;
+    let Ok(gw) = state.gateway() else {
+        return;
+    };
+    let gw_role = match role_preset.to_ascii_lowercase().as_str() {
+        "reader" | "analyst" | "read_only" | "read_only_analyst" => {
+            bw_gateway::GatewayRole::ReadOnlyAnalyst
+        }
+        "admin" | "owner" => bw_gateway::GatewayRole::Admin,
+        _ => bw_gateway::GatewayRole::BranchDev,
+    };
+    let mut rules = gw.pipeline().policy.resolve_ruleset(agent_name, gw_role);
+    rules.name = format!("agent-{agent_name}");
+    rules.allowed_schemas = gov.allowed_schemas.clone();
+    rules.allowed_tables = gov.allowed_tables.clone();
+    rules.blocked_tables = gov.blocked_tables.clone();
+    rules.blocked_collections = gov.blocked_tables.clone();
+    let _ = gw.pipeline().policy.upsert_agent_policy(agent_name, rules);
+
+    let next_ver = gw
+        .pipeline()
+        .policy
+        .get_agent_acl(agent_name)
+        .map(|existing| existing.raw.policy_version.saturating_add(1))
+        .unwrap_or(1);
+    let acl = bw_gateway::AgentAclPolicy {
+        agent_id: agent_name.to_string(),
+        policy_version: next_ver,
+        mode: bw_gateway::PolicyMode::Enforce,
+        default_deny_unlisted: false,
+        schemas: bw_gateway::AllowDenyGlob {
+            allowed: gov.allowed_schemas.clone(),
+            denied: Vec::new(),
+        },
+        tables: bw_gateway::ActionScopedAllowDeny {
+            read_allowed: gov.allowed_tables.clone(),
+            write_allowed: if gw_role == bw_gateway::GatewayRole::ReadOnlyAnalyst {
+                Vec::new()
+            } else {
+                gov.allowed_tables.clone()
+            },
+            ddl_allowed: Vec::new(),
+            denied: gov.blocked_tables.clone(),
+        },
+        collections: bw_gateway::ActionScopedAllowDeny {
+            read_allowed: gov.allowed_tables.clone(),
+            write_allowed: if gw_role == bw_gateway::GatewayRole::ReadOnlyAnalyst {
+                Vec::new()
+            } else {
+                gov.allowed_tables.clone()
+            },
+            ddl_allowed: Vec::new(),
+            denied: gov.blocked_tables.clone(),
+        },
+        columns: bw_gateway::ColumnAclPolicy::default(),
+        block_select_star_on_restricted: true,
+    };
+    let _ = gw.pipeline().policy.upsert_agent_acl(acl);
+}
+
+/// Immediately evicts an agent's live `PolicyRuleSet` and compiled `AgentAclPolicy` from `bw-gateway`.
+fn remove_agent_governance_from_gateway(state: &DaemonState, agent_name: &str) {
+    if let Ok(gw) = state.gateway() {
+        let _ = gw.pipeline().policy.remove_agent_policy(agent_name);
+        let _ = gw.pipeline().policy.remove_agent_acl(agent_name);
+    }
 }
 
 #[cfg(test)]

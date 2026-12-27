@@ -5,9 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "Verified TLS loopback connectivity to Backwrite gateway aliases"
 
+[features]
+default = []
+wireguard-boringtun = ["dep:boringtun"]
+
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }
+boringtun = { version = "0.7", optional = true }
 chrono = { workspace = true }
 hmac = { workspace = true }
 rand = { workspace = true }

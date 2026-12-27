@@ -107,7 +107,7 @@ pub async fn serve_clickhouse_listener_tls(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((client, _peer)) = accepted else {
+                let Ok((client, peer_addr)) = accepted else {
                     break;
                 };
                 let pipe = pipeline.clone();
@@ -115,6 +115,7 @@ pub async fn serve_clickhouse_listener_tls(
                 let sess = default_session.clone();
                 let tls = tls_config.clone();
                 connections.spawn(async move {
+                    let sess = pipe.resolve_tailnet_session(peer_addr, sess).await;
                     if let Some(cfg) = tls {
                         let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
                         if let Ok(tls_stream) = acceptor.accept(client).await {
@@ -621,7 +622,9 @@ pub fn build_clamped_clickhouse_query_path(
                     }
                 }
                 // Strip client overrides of overflow modes and raw `query=` (sent in POST body)
-                "timeout_overflow_mode" | "result_overflow_mode" | "read_overflow_mode"
+                "timeout_overflow_mode"
+                | "result_overflow_mode"
+                | "read_overflow_mode"
                 | "query" => {}
                 _ => passthrough.push(pair.to_string()),
             }

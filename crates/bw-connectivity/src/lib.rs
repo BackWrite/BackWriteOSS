@@ -5,10 +5,12 @@
 
 pub mod egress;
 pub mod oidc;
+pub mod openziti;
 pub mod router;
 pub mod tunnels;
 pub mod uri_gen;
 pub mod vault;
+pub mod wireguard;
 
 use anyhow::{bail, ensure, Context, Result};
 use rustls::pki_types::ServerName;

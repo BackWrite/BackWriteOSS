@@ -184,4 +184,78 @@ export class BackwriteClient {
   prometheusMetrics() {
     return this.request("GET", "/v1/metrics/prometheus");
   }
+
+  /** Lists pending and resolved HITL migration/write approvals. */
+  listApprovals() {
+    return this.request("GET", "/v1/gateway/approvals");
+  }
+
+  /** Approves a pending HITL request (requires human operator token). */
+  approveHitl(approvalId, note = null) {
+    return this.request(
+      "POST",
+      `/v1/gateway/approvals/${encodeURIComponent(approvalId)}/approve`,
+      { note }
+    );
+  }
+
+  /** Rejects a pending HITL request (requires human operator token). */
+  rejectHitl(approvalId, note = null) {
+    return this.request(
+      "POST",
+      `/v1/gateway/approvals/${encodeURIComponent(approvalId)}/reject`,
+      { note }
+    );
+  }
+
+  /** Immediately revokes an agent and terminates its active proxy sockets. */
+  revokeAgent(agentId, reason = null) {
+    return this.request("POST", "/v1/gateway/revoke", { agent_id: agentId, reason });
+  }
+
+  /** Fetches the Observe-mode risk report JSON. */
+  fetchRiskReport() {
+    return this.request("GET", "/v1/gateway/audit/risk-report");
+  }
+
+  /** Builds a zero-password virtual proxy URI embedding an ephemeral `bw_tok_*` token. */
+  static mintVirtualUri({
+    alias,
+    branch = "main",
+    engine = "postgres",
+    proxyHost = "127.0.0.1",
+    proxyPort = 5432,
+    agentRole = "read_only_analyst",
+    proxyToken,
+    mode = "ro",
+    ttlLabel = "1h",
+    requireTls = true,
+  }) {
+    if (!proxyToken || !proxyToken.startsWith("bw_tok_")) {
+      throw new Error("proxyToken must be an ephemeral Backwrite token (bw_tok_*), never a raw DB password");
+    }
+    const scheme =
+      engine === "valkey" || engine === "redis"
+        ? requireTls
+          ? "rediss"
+          : "redis"
+        : engine === "mongodb"
+          ? "mongodb"
+          : engine === "mysql" || engine === "mariadb"
+            ? "mysql"
+            : "postgres";
+    const user = encodeURIComponent(`${agentRole}.${alias}`);
+    const pass = encodeURIComponent(proxyToken);
+    const params = new URLSearchParams({
+      bw_mode: mode,
+      bw_alias: alias,
+      bw_branch: branch,
+      bw_role: agentRole,
+      bw_ttl: ttlLabel,
+    });
+    if (scheme === "postgres") {
+      params.set("sslmode", requireTls ? "verify-full" : "disable");
+    }
+    return `${scheme}://${user}:${pass}@${proxyHost}:${proxyPort}/${encodeURIComponent(branch)}?${params.toString()}`;
+  }
 }

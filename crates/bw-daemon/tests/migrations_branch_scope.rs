@@ -4,6 +4,8 @@
 //! drift, apply, and rollback must stay on the selected branch. The removed
 //! `promote` flag must be rejected by every migration action endpoint.
 
+mod common;
+
 use bw_daemon::{build_router, DaemonState};
 use bw_engine::catalog::EngineKind;
 use bw_engine::drivers::{InstanceConfig, InstancePaths};
@@ -20,30 +22,18 @@ const TOKEN: &str = "scope-secret";
 const INSTANCE: &str = "app-db";
 
 fn seed_sqlite_instance(bw_home: &Path, name: &str) {
+    common::seed_sqlite_runtime(bw_home, "3.53", "3.53.2");
     let paths = InstancePaths::for_instance(bw_home, name);
     fs::create_dir_all(&paths.main_data_dir).expect("create main_data_dir");
     fs::create_dir_all(&paths.config_dir).expect("create config_dir");
     fs::create_dir_all(&paths.run_dir).expect("create run_dir");
     fs::create_dir_all(&paths.logs_dir).expect("create logs_dir");
 
-    // Seed the cached pinned SQLite runtime so the embedded driver passes its
-    // exact-version check without downloading an engine during tests.
-    let runtime_dir = bw_home.join("engines/sqlite/3.53/bin");
-    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
-    let runtime_bin = runtime_dir.join("sqlite3");
-    fs::write(&runtime_bin, "#!/bin/sh\necho '3.53.0'\n").expect("write runtime stub");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o755))
-            .expect("chmod runtime stub");
-    }
-
     let cfg = InstanceConfig::new(
         name.to_string(),
         EngineKind::Sqlite,
         "3.53".to_string(),
-        "3.53.0".to_string(),
+        "3.53.2".to_string(),
         None,
     );
     save_instance_config(&paths, &cfg).expect("save instance config");

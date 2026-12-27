@@ -365,3 +365,56 @@ pub fn viewport_is_narrow() -> bool {
         .map(|width| width <= 860.0)
         .unwrap_or(false)
 }
+
+pub async fn gateway_list_approvals(token: &str) -> ApiResponse {
+    get_json("/v1/gateway/approvals", token).await
+}
+
+pub async fn gateway_approve_hitl(token: &str, approval_id: &str, note: Option<&str>) -> ApiResponse {
+    let path = format!("/v1/gateway/approvals/{}/approve", encode_segment(approval_id));
+    post_json(&path, token, &serde_json::json!({ "note": note })).await
+}
+
+pub async fn gateway_reject_hitl(token: &str, approval_id: &str, note: Option<&str>) -> ApiResponse {
+    let path = format!("/v1/gateway/approvals/{}/reject", encode_segment(approval_id));
+    post_json(&path, token, &serde_json::json!({ "note": note })).await
+}
+
+pub async fn gateway_revoke_agent(token: &str, agent_id: &str, reason: Option<&str>) -> ApiResponse {
+    post_json(
+        "/v1/gateway/revoke",
+        token,
+        &serde_json::json!({ "agent_id": agent_id, "reason": reason }),
+    )
+    .await
+}
+
+pub async fn gateway_audit_risk_report(token: &str) -> ApiResponse {
+    get_json("/v1/gateway/audit/risk-report", token).await
+}
+
+pub async fn gateway_audit_verify(token: &str) -> ApiResponse {
+    get_json("/v1/gateway/audit/verify", token).await
+}
+
+pub async fn gateway_dba_explain(token: &str, engine: &str, plan: &str) -> ApiResponse {
+    post_json(
+        "/v1/gateway/dba/explain",
+        token,
+        &serde_json::json!({ "engine": engine, "plan": plan }),
+    )
+    .await
+}
+
+pub async fn gateway_dba_lint_locks(token: &str, sql: &str, emit_down: bool) -> ApiResponse {
+    post_json(
+        "/v1/gateway/dba/lint-locks",
+        token,
+        &serde_json::json!({ "sql": sql, "emit_down": emit_down }),
+    )
+    .await
+}
+
+pub async fn gateway_list_engines(token: &str) -> ApiResponse {
+    get_json("/v1/gateway/engines", token).await
+}

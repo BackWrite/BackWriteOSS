@@ -101,7 +101,7 @@ pub async fn serve_mongo_listener_tls(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((client, _peer)) = accepted else {
+                let Ok((client, peer_addr)) = accepted else {
                     break;
                 };
                 let pipe = pipeline.clone();
@@ -109,6 +109,7 @@ pub async fn serve_mongo_listener_tls(
                 let sess = default_session.clone();
                 let tls = tls_config.clone();
                 connections.spawn(async move {
+                    let sess = pipe.resolve_tailnet_session(peer_addr, sess).await;
                     if let Some(cfg) = tls {
                         let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
                         let guard = crate::wire::upstream::TlsAcceptGuard::from_config(
@@ -188,7 +189,8 @@ pub fn inspect_mongo_command(
     require_where: bool,
 ) -> GatewayResult<(String, Option<String>, bool)> {
     let registry = crate::control::CommandRegistry::new();
-    let report = crate::control::scan_mongo_bson_deep(doc, "local", "default", require_where, &registry);
+    let report =
+        crate::control::scan_mongo_bson_deep(doc, "local", "default", require_where, &registry);
     if let crate::control::ControlDecision::Block { safe_error, .. } =
         crate::control::evaluate_scan(&report, role)
     {
@@ -328,7 +330,9 @@ where
         }
 
         pipeline.limits.check_query_rate(&session.agent_id)?;
-        let rules = pipeline.policy.resolve_ruleset(&session.agent_id, session.role);
+        let rules = pipeline
+            .policy
+            .resolve_ruleset(&session.agent_id, session.role);
 
         let cmd_doc = extract_first_command_doc(opcode, &body);
         let registry = crate::control::CommandRegistry::new();
@@ -496,23 +500,25 @@ where
         pipeline
             .limits
             .record_egress(&session.agent_id, 1, egress)?;
-        pipeline.audit.record_query(&crate::audit::AuditQueryInput {
-            trace_id: &trace_id,
-            agent_id: &session.agent_id,
-            role: session.role,
-            branch_id: &route.branch_id,
-            engine: route.engine,
-            raw_sql: &format!("MONGO {cmd_name} {}", coll_name),
-            tables_touched: &tables,
-            columns_masked: &masked_cols,
-            rows_returned: 1,
-            outcome: if masked_cols.is_empty() {
-                decision.outcome
-            } else {
-                EnforcementOutcome::AllowMasked
-            },
-            latency_us: elapsed_us(started),
-        })?;
+        pipeline
+            .audit
+            .record_query(&crate::audit::AuditQueryInput {
+                trace_id: &trace_id,
+                agent_id: &session.agent_id,
+                role: session.role,
+                branch_id: &route.branch_id,
+                engine: route.engine,
+                raw_sql: &format!("MONGO {cmd_name} {}", coll_name),
+                tables_touched: &tables,
+                columns_masked: &masked_cols,
+                rows_returned: 1,
+                outcome: if masked_cols.is_empty() {
+                    decision.outcome
+                } else {
+                    EnforcementOutcome::AllowMasked
+                },
+                latency_us: elapsed_us(started),
+            })?;
 
         client
             .write_all(&out_bytes)

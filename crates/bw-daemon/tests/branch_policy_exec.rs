@@ -2,6 +2,8 @@
 
 //! Focused route tests for branch safety policy enforcement on direct SQL exec.
 
+mod common;
+
 use bw_daemon::{build_router, DaemonState};
 use bw_engine::catalog::EngineKind;
 use bw_engine::drivers::{InstanceConfig, InstancePaths};
@@ -13,22 +15,12 @@ use std::path::Path;
 use tokio::net::TcpListener;
 
 fn seed_sqlite_instance(bw_home: &Path, name: &str) {
+    common::seed_sqlite_runtime(bw_home, "3.55", "3.55.0");
     let paths = InstancePaths::for_instance(bw_home, name);
     fs::create_dir_all(&paths.main_data_dir).expect("create main_data_dir");
     fs::create_dir_all(&paths.config_dir).expect("create config_dir");
     fs::create_dir_all(&paths.run_dir).expect("create run_dir");
     fs::create_dir_all(&paths.logs_dir).expect("create logs_dir");
-
-    let runtime_dir = bw_home.join("engines/sqlite/3.55/bin");
-    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
-    let runtime_bin = runtime_dir.join("sqlite3");
-    fs::write(&runtime_bin, "#!/bin/sh\necho '3.55.0'\n").expect("write runtime stub");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o755))
-            .expect("chmod runtime stub");
-    }
 
     let cfg = InstanceConfig::new(
         name.to_string(),
@@ -378,4 +370,79 @@ async fn exec_keeps_create_trigger_blocks_together() {
     let (status, res) = exec(&daemon, "trigger", json!({ "sql": sql })).await;
     assert_eq!(status, 200, "trigger exec: {res}");
     assert_eq!(res["rows"][0][0], "7");
+}
+
+#[tokio::test]
+async fn exec_uses_selected_sqlite_runtime_and_preserves_result_types() {
+    let (_tmp, daemon) = start_daemon().await;
+    create_policy_branch(
+        &daemon,
+        "native-version",
+        "unmasked",
+        "permissive",
+        "read_write",
+    )
+    .await;
+    let (status, result) = exec(&daemon, "native-version", json!({"sql":"SELECT sqlite_version() AS z_version, X'ff00' AS a_blob, NULL AS b_null, 'comma,quote''line' || char(10) || 'next' AS c_text, 'left' || char(0) || 'right' AS d_nul"})).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(
+        result["columns"],
+        json!(["z_version", "a_blob", "b_null", "c_text", "d_nul"])
+    );
+    assert_eq!(
+        result["rows"][0],
+        json!([
+            "3.55.0",
+            "0xff00",
+            "NULL",
+            "comma,quote'line\nnext",
+            "left\0right"
+        ])
+    );
+    let (status, empty) = exec(
+        &daemon,
+        "native-version",
+        json!({"sql":"SELECT email, role FROM users WHERE 0"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{empty}");
+    assert_eq!(empty["columns"], json!(["email", "role"]));
+    assert_eq!(empty["rows"], json!([]));
+    let (status, scalars) = exec(
+        &daemon,
+        "native-version",
+        json!({"sql":"SELECT 9223372036854775807 AS wide, 1.25 AS real_value, '' AS empty_text"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{scalars}");
+    assert_eq!(
+        scalars["rows"][0],
+        json!(["9223372036854775807", "1.25", ""])
+    );
+    let (status, commented) = exec(
+        &daemon,
+        "native-version",
+        json!({"sql":"SELECT 'left' || char(0) || 'right' AS value -- trailing comment"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{commented}");
+    assert_eq!(commented["rows"][0][0], "left\0right");
+    let (status, precise) = exec(
+        &daemon,
+        "native-version",
+        json!({"sql":"SELECT CAST('0.10000000000000002' AS REAL) AS precise"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{precise}");
+    assert_eq!(precise["rows"][0][0], "0.10000000000000002");
+    let (status, _) = exec(
+        &daemon,
+        "native-version",
+        json!({"sql":format!("SELECT writefile('{}', 'denied')", _tmp.path().join("must-not-write").display())}),
+    )
+    .await;
+    assert_ne!(
+        status, 200,
+        "native shell file functions must not expand query authority"
+    );
 }

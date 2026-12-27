@@ -1,0 +1,6 @@
+apiVersion: v2
+name: backwrite
+description: Backwrite database security gateway & CoW control plane (zero public DB ports)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

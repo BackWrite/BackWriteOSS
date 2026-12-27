@@ -104,7 +104,7 @@ pub async fn serve_postgres_listener(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((client, _peer)) = accepted else {
+                let Ok((client, peer_addr)) = accepted else {
                     break;
                 };
                 let pipe = pipeline.clone();
@@ -112,6 +112,7 @@ pub async fn serve_postgres_listener(
                 let sess = default_session.clone();
                 let tls = tls_config.clone();
                 connections.spawn(async move {
+                    let sess = pipe.resolve_tailnet_session(peer_addr, sess).await;
                     let _ = handle_pg_connection(client, pipe, rt, sess, tls).await;
                 });
             }
@@ -167,9 +168,8 @@ async fn handle_pg_connection(
                     .await
                     .map_err(|e| GatewayError::io("write SSL accept", e))?;
                 let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
-                let guard = crate::wire::upstream::TlsAcceptGuard::from_config(
-                    &pipeline.config.gateway,
-                );
+                let guard =
+                    crate::wire::upstream::TlsAcceptGuard::from_config(&pipeline.config.gateway);
                 let mut tls_client = guard.accept(&acceptor, client).await?;
                 let mut session = session;
                 let peer = crate::wire::upstream::extract_mtls_peer_details(
@@ -693,9 +693,10 @@ where
             }
             // ReadyForQuery ('Z'): finalize egress check & audit log.
             b'Z' => {
-                if let Err(err) = pipeline
-                    .limits
-                    .record_egress(&session.agent_id, row_count, egress_bytes)
+                if let Err(err) =
+                    pipeline
+                        .limits
+                        .record_egress(&session.agent_id, row_count, egress_bytes)
                 {
                     let err_body = build_pg_error_response("54000", &err.to_string());
                     write_pg_typed_message(client, b'E', &err_body).await?;

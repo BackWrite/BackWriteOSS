@@ -11,6 +11,7 @@ use bw_gateway::{
     GatewayRole, GatewayServer, PolicyDocument, PolicyEvaluator, PolicyRequest, SessionContext,
     SqlDialect, StartProxyOptions, TargetEnvironment,
 };
+use chrono::Timelike;
 use clap::Subcommand;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -97,6 +98,7 @@ pub enum TokenCommands {
 
 /// Subcommands under `backwrite policy ...`.
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum PolicyCommands {
     /// Validate a declarative JSON or YAML 7-layer gateway policy file.
     Validate {
@@ -110,8 +112,8 @@ pub enum PolicyCommands {
         #[arg(long, default_value = "claude-code")]
         agent: String,
 
-        /// SQL query to evaluate.
-        #[arg(long)]
+        /// SQL query to evaluate (omit when running a `--fixtures` CI suite).
+        #[arg(long, default_value = "")]
         sql: String,
 
         /// Effective gateway role (`read_only_analyst`, `branch_dev`, `admin`).
@@ -129,6 +131,26 @@ pub enum PolicyCommands {
         /// Optional custom policy JSON/YAML file to test against.
         #[arg(long)]
         policy_file: Option<PathBuf>,
+
+        /// Optional Cedar ABAC policy file path OR starter template name (`read-only-analyst`, `oncall-time-boxed`, `strict-tenant-isolated`).
+        #[arg(long)]
+        cedar: Option<String>,
+
+        /// Optional agent tags passed into Cedar principal attributes (repeatable, e.g., `--tag oncall`).
+        #[arg(long)]
+        tag: Vec<String>,
+
+        /// Optional UTC hour override (`0..=23`) for time-boxed Cedar ABAC testing.
+        #[arg(long)]
+        hour_utc: Option<i64>,
+
+        /// Optional tenant ID claim for Cedar ABAC and RLS testing.
+        #[arg(long)]
+        tenant: Option<String>,
+
+        /// Optional Policy-as-Code CI JSON fixture file testing SQL queries, RESP payloads, and error scrubbing.
+        #[arg(long)]
+        fixtures: Option<PathBuf>,
     },
 }
 
@@ -152,6 +174,76 @@ pub enum AuditCommands {
         /// Maximum records to display (default: `20`).
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// Cryptographically verify the SHA-256 + Ed25519 hash chain in `gateway_audit.sqlite`.
+    Verify,
+    /// Generate an Observe/Shadow risk report summarizing denied queries, DLP hits, and chain status.
+    RiskReport {
+        /// Also output a ready-to-apply Cedar policy file generated from observed audit traffic.
+        #[arg(long, default_value_t = false)]
+        generate_policy: bool,
+    },
+    /// Export a signed compliance evidence bundle (`pci-dss`, `iso27001`, `soc2`, `gdpr`).
+    Export {
+        /// Compliance standard (`pci-dss`, `iso27001`, `soc2`, `gdpr`).
+        #[arg(long, default_value = "pci-dss")]
+        standard: String,
+        /// Maximum audit records to embed (default: `200`, max: `500`).
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+}
+
+/// Arguments for `backwrite revoke` (instant active-session kill-switch & token revocation).
+#[derive(clap::Args, Debug)]
+pub struct RevokeArgs {
+    /// Revoke a specific ephemeral proxy token ID (`tok-...`).
+    #[arg(long)]
+    pub token: Option<String>,
+    /// Revoke and drop all active sessions for an agent ID.
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// Revoke and drop all active sessions arriving over a tunnel ID.
+    #[arg(long)]
+    pub tunnel: Option<String>,
+    /// Engage global emergency kill-switch and drop ALL active sessions.
+    #[arg(long, default_value_t = false)]
+    pub all: bool,
+}
+
+/// Subcommands under `backwrite approval ...` (wire-level HITL approval queue).
+#[derive(Subcommand, Debug)]
+pub enum ApprovalCommands {
+    /// List pending (or recent) HITL approval requests from `gateway_hitl.sqlite`.
+    List {
+        /// Show all approvals including resolved/timed-out (default: pending only).
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Maximum records to display (default: `50`).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Approve a pending HITL request by `apr-...` ID.
+    Approve {
+        /// Approval ID (`apr-...`).
+        id: String,
+        /// Approver identity label (default: `"operator"`).
+        #[arg(long, default_value = "operator")]
+        by: String,
+        /// Optional approval note / ticket reference.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Reject a pending HITL request by `apr-...` ID.
+    Reject {
+        /// Approval ID (`apr-...`).
+        id: String,
+        /// Reviewer identity label (default: `"operator"`).
+        #[arg(long, default_value = "operator")]
+        by: String,
+        /// Optional rejection reason.
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -375,9 +467,21 @@ pub fn handle_policy(bw_home: &Path, action: PolicyCommands, json: bool) -> Resu
             env,
             engine,
             policy_file,
+            cedar,
+            tag,
+            hour_utc,
+            tenant,
+            fixtures,
         } => {
             if let Some(ref pfile) = policy_file {
                 pipeline.policy.reload_from_path(pfile)?;
+            }
+            if let Some(ref fix_path) = fixtures {
+                run_policy_ci_fixtures(&pipeline, fix_path, json)?;
+                return Ok(());
+            }
+            if sql.trim().is_empty() {
+                anyhow::bail!("--sql is required unless --fixtures <path.json> is provided");
             }
             let gw_role = GatewayRole::parse(&role)
                 .ok_or_else(|| anyhow::anyhow!("unknown role '{role}'"))?;
@@ -404,12 +508,54 @@ pub fn handle_policy(bw_home: &Path, action: PolicyCommands, json: bool) -> Resu
                 is_write: parsed.is_write,
             });
             let session = SessionContext {
-                agent_id: agent,
+                agent_id: agent.clone(),
                 role: gw_role,
-                tenant_id: None,
+                tenant_id: tenant.clone(),
                 branch_scope: None,
                 token_id: None,
                 expires_at: None,
+            };
+            let cedar_decision = if let Some(ref cedar_spec) = cedar {
+                let cedar_src = if let Some(tpl) = bw_gateway::cedar_starter_template(cedar_spec) {
+                    tpl.to_string()
+                } else {
+                    std::fs::read_to_string(cedar_spec)?
+                };
+                let cedar_engine = bw_gateway::CedarAbacEngine::from_cedar_str(&cedar_src)?;
+                let reg = bw_gateway::CommandRegistry::new();
+                let scan = bw_gateway::scan_sql_deep(&sql, &engine, &session, 1000, &reg);
+                let ctrl = bw_gateway::evaluate_scan(&scan, gw_role);
+                let op = if parsed.is_write {
+                    bw_gateway::UniversalOp::WriteUpdateScoped
+                } else {
+                    bw_gateway::UniversalOp::ReadRange
+                };
+                let table = parsed.tables.first().cloned().unwrap_or_default();
+                let hour = hour_utc.unwrap_or_else(|| i64::from(chrono::Utc::now().hour()));
+                Some(cedar_engine.evaluate_after_control(
+                    &ctrl,
+                    &bw_gateway::CedarEvalRequest {
+                        agent_id: agent,
+                        role: gw_role.as_str().to_string(),
+                        tenant_id: tenant.clone().unwrap_or_default(),
+                        mtls_san: String::new(),
+                        tailscale_user: String::new(),
+                        tags: tag,
+                        op,
+                        resource_uri: format!("sql://{engine}/{table}"),
+                        schema: "public".to_string(),
+                        table,
+                        classification: String::new(),
+                        resource_tenant_id: tenant.unwrap_or_default(),
+                        hour_utc: hour,
+                        source_ip: "127.0.0.1".to_string(),
+                        mode: "enforce".to_string(),
+                        estimated_rows: 100,
+                        hitl_approved: false,
+                    },
+                )?)
+            } else {
+                None
             };
             let rewritten = if matches!(
                 decision.outcome,
@@ -435,6 +581,7 @@ pub fn handle_policy(bw_home: &Path, action: PolicyCommands, json: bool) -> Resu
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "decision": decision,
+                        "cedar": cedar_decision,
                         "parsed": parsed,
                         "rewritten": rewritten,
                     }))?
@@ -444,6 +591,9 @@ pub fn handle_policy(bw_home: &Path, action: PolicyCommands, json: bool) -> Resu
                     "Outcome: {:?} (layer: {}) — {}",
                     decision.outcome, decision.decided_by_layer, decision.reason
                 );
+                if let Some(ref cd) = cedar_decision {
+                    println!("Cedar ABAC: allowed={} — {}", cd.allowed, cd.reason);
+                }
                 if let Some(rw) = rewritten {
                     println!("Rewritten SQL: {}", rw.sql);
                 }
@@ -501,6 +651,261 @@ pub fn handle_audit(bw_home: &Path, action: AuditCommands, json: bool) -> Result
                         r.redacted_sql
                     );
                 }
+            }
+        }
+        AuditCommands::Verify => {
+            let report = pipeline.audit.verify_chain()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.valid {
+                println!(
+                    "AUDIT CHAIN VERIFIED: {} entries checked ({} Ed25519-signed), head={}",
+                    report.entries_checked,
+                    report.signed_entries_verified,
+                    report.head_hash.as_deref().unwrap_or("empty")
+                );
+                println!("Public key (Ed25519): {}", report.public_key_hex);
+            } else {
+                eprintln!(
+                    "AUDIT CHAIN TAMPERING DETECTED at row {:?}: {}",
+                    report.first_broken_id,
+                    report.reason.as_deref().unwrap_or("unknown integrity error")
+                );
+            }
+            if !report.valid {
+                anyhow::bail!(
+                    "gateway audit chain verification failed: {}",
+                    report.reason.as_deref().unwrap_or("integrity error")
+                );
+            }
+        }
+        AuditCommands::RiskReport { generate_policy } => {
+            if generate_policy {
+                let cedar = pipeline.audit.generate_recommended_cedar_policy()?;
+                println!("{cedar}");
+            } else {
+                let report = pipeline.audit.generate_risk_report()?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        }
+        AuditCommands::Export { standard, limit } => {
+            let std_kind = bw_gateway::ComplianceStandard::parse(&standard).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown compliance standard '{standard}' (expected pci-dss|iso27001|soc2|gdpr)"
+                )
+            })?;
+            let bundle = bw_gateway::export_compliance_bundle(&pipeline.audit, std_kind, limit)?;
+            println!("{}", serde_json::to_string_pretty(&bundle)?);
+        }
+    }
+    Ok(())
+}
+
+/// Runs a Policy-as-Code CI fixture suite (JSON array of `{kind, input, expect_allow, expect_redacted_contains}`)
+/// against `pipeline`, failing with non-zero exit if any assertion fails.
+fn run_policy_ci_fixtures(
+    pipeline: &bw_gateway::GatewayPipeline,
+    path: &Path,
+    json_out: bool,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct FixtureCase {
+        name: String,
+        kind: String, // "sql" | "resp" | "error_scrub" | "dlp"
+        input: String,
+        #[serde(default = "default_branch_dev")]
+        role: String,
+        #[serde(default)]
+        expect_allow: Option<bool>,
+        #[serde(default)]
+        expect_contains: Option<String>,
+        #[serde(default)]
+        expect_not_contains: Option<String>,
+    }
+    fn default_branch_dev() -> String {
+        "branch_dev".to_string()
+    }
+
+    let raw = std::fs::read_to_string(path)?;
+    let cases: Vec<FixtureCase> = serde_json::from_str(&raw)?;
+    let mut failures = Vec::new();
+    let reg = bw_gateway::CommandRegistry::new();
+
+    for c in &cases {
+        let gw_role = GatewayRole::parse(&c.role).unwrap_or(GatewayRole::BranchDev);
+        let sess = SessionContext {
+            agent_id: "ci-fixture".into(),
+            role: gw_role,
+            tenant_id: None,
+            branch_scope: Some("main".into()),
+            token_id: None,
+            expires_at: None,
+        };
+        match c.kind.as_str() {
+            "sql" => {
+                let allowed = pipeline
+                    .prepare_sql(
+                        &sess,
+                        "main",
+                        EngineKind::Postgres,
+                        TargetEnvironment::CowBranch,
+                        &c.input,
+                        &HashMap::new(),
+                    )
+                    .is_ok();
+                if let Some(exp) = c.expect_allow {
+                    if allowed != exp {
+                        failures.push(format!("{}: expected allow={exp}, got {allowed}", c.name));
+                    }
+                }
+            }
+            "resp" => {
+                let args: Vec<String> = c.input.split_whitespace().map(str::to_string).collect();
+                let rep = bw_gateway::scan_resp_deep(&args, "ci", &sess, &reg);
+                let allowed = matches!(
+                    bw_gateway::evaluate_scan(&rep, gw_role),
+                    bw_gateway::ControlDecision::Allow
+                );
+                if let Some(exp) = c.expect_allow {
+                    if allowed != exp {
+                        failures.push(format!("{}: expected allow={exp}, got {allowed}", c.name));
+                    }
+                }
+            }
+            "error_scrub" => {
+                let scrubbed = bw_gateway::scrub_error_message(&c.input);
+                if let Some(ref must) = c.expect_contains {
+                    if !scrubbed.contains(must) {
+                        failures.push(format!("{}: scrubbed output missing '{must}'", c.name));
+                    }
+                }
+                if let Some(ref forbid) = c.expect_not_contains {
+                    if scrubbed.contains(forbid) {
+                        failures.push(format!("{}: scrubbed output still contains '{forbid}'", c.name));
+                    }
+                }
+            }
+            "dlp" => {
+                let dlp = bw_gateway::redact_content_dlp(&c.input);
+                if let Some(ref must) = c.expect_contains {
+                    if !dlp.redacted.contains(must) {
+                        failures.push(format!("{}: DLP output missing '{must}'", c.name));
+                    }
+                }
+                if let Some(ref forbid) = c.expect_not_contains {
+                    if dlp.redacted.contains(forbid) {
+                        failures.push(format!("{}: DLP output still contains '{forbid}'", c.name));
+                    }
+                }
+            }
+            other => failures.push(format!("{}: unknown fixture kind '{other}'", c.name)),
+        }
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "total": cases.len(),
+                "passed": cases.len().saturating_sub(failures.len()),
+                "failures": failures,
+            }))?
+        );
+    } else {
+        println!(
+            "Policy CI fixtures: {}/{} passed",
+            cases.len().saturating_sub(failures.len()),
+            cases.len()
+        );
+    }
+    if !failures.is_empty() {
+        anyhow::bail!("policy CI fixtures failed: {}", failures.join("; "));
+    }
+    Ok(())
+}
+
+/// Handles `backwrite revoke --token | --agent | --tunnel | --all`.
+pub fn handle_revoke(bw_home: &Path, args: RevokeArgs, json: bool) -> Result<()> {
+    let pipeline = open_gateway_pipeline(bw_home)?;
+    let mut actions: Vec<String> = Vec::new();
+    let mut killed_conns = 0usize;
+
+    if let Some(ref tok_id) = args.token {
+        pipeline.auth.revoke_token(tok_id)?;
+        killed_conns += pipeline.conn_tracker.revoke_token(tok_id);
+        actions.push(format!("revoked token {tok_id}"));
+    }
+    if let Some(ref agent_id) = args.agent {
+        let _ = pipeline.policy.remove_agent_policy(agent_id);
+        killed_conns += pipeline.conn_tracker.revoke_agent(agent_id);
+        actions.push(format!("revoked agent {agent_id}"));
+    }
+    if let Some(ref tunnel_id) = args.tunnel {
+        killed_conns += pipeline.conn_tracker.revoke_tunnel(tunnel_id);
+        actions.push(format!("revoked tunnel {tunnel_id}"));
+    }
+    if args.all {
+        killed_conns += pipeline.conn_tracker.set_emergency_paused(true);
+        actions.push("engaged global emergency pause & dropped all sessions".to_string());
+    }
+    if actions.is_empty() {
+        anyhow::bail!("specify at least one of --token, --agent, --tunnel, or --all");
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "actions": actions,
+                "active_connections_killed": killed_conns,
+            }))?
+        );
+    } else {
+        println!(
+            "Kill-switch executed: {} (active connections dropped: {killed_conns})",
+            actions.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Handles `backwrite approval list|approve|reject`.
+pub fn handle_approval(bw_home: &Path, action: ApprovalCommands, json: bool) -> Result<()> {
+    let pipeline = open_gateway_pipeline(bw_home)?;
+    match action {
+        ApprovalCommands::List { all, limit } => {
+            let items = pipeline.hitl.list(!all, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("No HITL approval requests found.");
+            } else {
+                for item in &items {
+                    println!(
+                        "{} [{:?}] agent={} branch={} engine={} — {}",
+                        item.approval_id,
+                        item.status,
+                        item.agent_id,
+                        item.branch_id,
+                        item.engine,
+                        item.statement_sql
+                    );
+                }
+            }
+        }
+        ApprovalCommands::Approve { id, by, note } => {
+            let res = pipeline.hitl.approve(&id, &by, note.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("Approved {} by {}", res.approval_id, by);
+            }
+        }
+        ApprovalCommands::Reject { id, by, note } => {
+            let res = pipeline.hitl.reject(&id, &by, note.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("Rejected {} by {}", res.approval_id, by);
             }
         }
     }

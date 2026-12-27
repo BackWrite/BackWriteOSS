@@ -16,6 +16,7 @@ mod agent_control_routes;
 mod auth_routes;
 mod branch_routes;
 mod cdc_routes;
+pub mod cf_access;
 mod change_routes;
 mod gateway_routes;
 mod harness_routes;
@@ -82,6 +83,8 @@ pub struct DaemonState {
     engine_progress: Arc<Mutex<HashMap<String, InstallProgress>>>,
     gateway_server: Arc<Mutex<Option<bw_gateway::GatewayServer>>>,
     release_store: Arc<Mutex<Option<bw_git::ReleaseStore>>>,
+    cf_access: Arc<Mutex<Option<cf_access::CloudflareAccessGuard>>>,
+    mesh_webhook_secret: Option<String>,
     metrics: Arc<DaemonMetrics>,
 }
 
@@ -96,6 +99,9 @@ impl DaemonState {
             .ok()
             .map(|value| value.trim().trim_end_matches('/').to_string())
             .filter(|value| !value.is_empty());
+        let mesh_webhook_secret = std::env::var("BACKWRITE_MESH_WEBHOOK_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         Self {
             bw_home: bw_home.into(),
             default_instance: default_instance.into(),
@@ -108,8 +114,39 @@ impl DaemonState {
             engine_progress: Arc::new(Mutex::new(HashMap::new())),
             gateway_server: Arc::new(Mutex::new(None)),
             release_store: Arc::new(Mutex::new(None)),
+            cf_access: Arc::new(Mutex::new(None)),
+            mesh_webhook_secret,
             metrics: Arc::new(DaemonMetrics::default()),
         }
+    }
+
+    /// Attaches a Cloudflare Access JWT verifier guard to verify `Cf-Access-Jwt-Assertion`
+    /// headers on incoming HTTP and MCP requests.
+    pub fn with_cloudflare_access(
+        self,
+        verifier: Arc<bw_connectivity::tunnels::CloudflareAccessVerifier>,
+        required: bool,
+    ) -> Self {
+        if let Ok(mut guard) = self.cf_access.lock() {
+            *guard = Some(cf_access::CloudflareAccessGuard { verifier, required });
+        }
+        self
+    }
+
+    /// Returns the active Cloudflare Access guard if configured.
+    pub(crate) fn cloudflare_access_guard(&self) -> Option<cf_access::CloudflareAccessGuard> {
+        self.cf_access.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Sets the HMAC-SHA256 secret used to authenticate NetBird / Headscale peer-identity webhooks.
+    pub fn with_mesh_webhook_secret(mut self, secret: impl Into<String>) -> Self {
+        let s = secret.into();
+        self.mesh_webhook_secret = if s.trim().is_empty() { None } else { Some(s) };
+        self
+    }
+
+    pub(crate) fn mesh_webhook_secret(&self) -> Option<&str> {
+        self.mesh_webhook_secret.as_deref()
     }
 
     /// Enables the legacy explicit development `Authorization: Bearer <token>`
@@ -705,6 +742,10 @@ pub fn build_router(state: DaemonState) -> Router {
     let inner: Router = routes().with_state(state.clone());
     let layered = tower::ServiceBuilder::new()
         .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            cf_access::cf_access_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             state,
             auth_routes::access_guard,
         ))
@@ -730,12 +771,26 @@ fn routes() -> Router<DaemonState> {
             delete(auth_routes::auth_delete_account),
         )
         .route("/v1/auth/logout", post(auth_routes::auth_logout))
+        .route(
+            "/v1/auth/accounts/{id}/status",
+            post(auth_routes::auth_account_status),
+        )
         .route("/v1/auth/logout-all", post(auth_routes::auth_logout_all))
+        .route("/v1/auth/password", post(auth_routes::auth_change_password))
+        .route(
+            "/v1/auth/recovery-codes",
+            post(auth_routes::auth_recovery_codes),
+        )
+        .route("/v1/auth/recover", post(auth_routes::auth_recover))
         .route(
             "/v1/auth/security-events",
             get(auth_routes::auth_security_events),
         )
         .route("/v1/auth/devices", get(auth_routes::auth_list_devices))
+        .route(
+            "/v1/auth/devices/revoke-others",
+            post(auth_routes::auth_revoke_other_devices),
+        )
         .route(
             "/v1/auth/devices/request",
             post(auth_routes::auth_device_request),
@@ -925,6 +980,48 @@ fn routes() -> Router<DaemonState> {
         )
         .route("/v1/policies/check", post(gateway_routes::check_policy))
         .route("/v1/gateway/audit", get(gateway_routes::tail_gateway_audit))
+        .route("/v1/gateway/revoke", post(gateway_routes::gateway_revoke))
+        .route(
+            "/v1/gateway/approvals",
+            get(gateway_routes::list_hitl_approvals),
+        )
+        .route(
+            "/v1/gateway/approvals/{id}/approve",
+            post(gateway_routes::approve_hitl_request),
+        )
+        .route(
+            "/v1/gateway/approvals/{id}/reject",
+            post(gateway_routes::reject_hitl_request),
+        )
+        .route(
+            "/v1/gateway/audit/risk-report",
+            get(gateway_routes::audit_risk_report),
+        )
+        .route(
+            "/v1/gateway/audit/verify",
+            get(gateway_routes::audit_verify_chain),
+        )
+        .route("/v1/gateway/dba/explain", post(gateway_routes::dba_explain))
+        .route(
+            "/v1/gateway/dba/lint-locks",
+            post(gateway_routes::dba_lint_locks),
+        )
+        .route(
+            "/v1/gateway/dba/schema-discover",
+            post(gateway_routes::dba_schema_discover),
+        )
+        .route(
+            "/v1/gateway/dba/verify-ledger",
+            post(gateway_routes::dba_verify_ledger),
+        )
+        .route(
+            "/v1/gateway/engines",
+            get(gateway_routes::list_advanced_engines),
+        )
+        .route(
+            "/v1/gateway/sync/mesh-peers",
+            post(gateway_routes::sync_mesh_peers),
+        )
         .route("/v1/audit/ws", get(gateway_routes::ws_audit_traces))
         .route(
             "/v1/changes/pending",

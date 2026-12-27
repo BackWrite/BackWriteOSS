@@ -470,12 +470,25 @@ pub(crate) async fn run_checks(
     Json(payload): Json<RunChecksPayload>,
 ) -> Result<Json<ReleaseRecord>, ApiError> {
     state.check_auth(&headers)?;
+    if payload.target_db.is_some() == payload.target_uri.is_some()
+        || payload.shadow_queries.is_empty()
+    {
+        return Err(ApiError::BadRequest(
+            "exactly one real target and nonempty representative shadow_queries are required"
+                .into(),
+        ));
+    }
     let store = state.change_store()?;
     let rel_store = state.release_store()?;
     let gw_policy = state
         .gateway()
         .map(|g| Arc::new(g.pipeline().policy.clone()))
-        .unwrap_or_else(|_| Arc::new(bw_gateway::GatewayPolicyEngine::default()));
+        .map_err(|_| {
+            ApiError::BadRequest(
+                "configured gateway policy is unavailable; release checks cannot be certified"
+                    .into(),
+            )
+        })?;
 
     let id_c = id.clone();
     let rel_c = rel_store.clone();

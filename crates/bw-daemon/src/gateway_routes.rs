@@ -996,6 +996,395 @@ pub(crate) async fn gateway_proxy_stop(
     ))
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct GatewayRevokePayload {
+    token_id: Option<String>,
+    agent_id: Option<String>,
+    tunnel_id: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+/// Rejects agent proxy tokens (`bw_tok_*`) on human-only control endpoints (HITL approve/reject & revoke).
+fn require_human_operator(headers: &HeaderMap) -> Result<(), ApiError> {
+    let raw_auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let x_tok = headers
+        .get("x-backwrite-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if raw_auth.contains("bw_tok_") || x_tok.contains("bw_tok_") {
+        return Err(ApiError::Unauthorized(
+            "agent proxy tokens are forbidden on human-only HITL/kill-switch endpoints".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /v1/gateway/revoke` — instant active-socket kill-switch & token/agent revocation (human/admin only).
+pub(crate) async fn gateway_revoke(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<GatewayRevokePayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    require_human_operator(&headers)?;
+    let actor = state.actor_label(&headers);
+    let gw = state.gateway()?;
+    let mut killed = 0usize;
+    if let Some(ref tok) = payload.token_id {
+        let _ = gw.pipeline().auth.revoke_token(tok);
+        killed += gw.pipeline().conn_tracker.revoke_token(tok);
+    }
+    if let Some(ref agent) = payload.agent_id {
+        let _ = gw.pipeline().policy.remove_agent_policy(agent);
+        killed += gw.pipeline().conn_tracker.revoke_agent(agent);
+    }
+    if let Some(ref tunnel) = payload.tunnel_id {
+        killed += gw.pipeline().conn_tracker.revoke_tunnel(tunnel);
+    }
+    if payload.all {
+        killed += gw.pipeline().conn_tracker.set_emergency_paused(true);
+    }
+    let _ = gw
+        .pipeline()
+        .audit
+        .record_query(&bw_gateway::AuditQueryInput {
+            trace_id: &format!("rev-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            agent_id: &actor,
+            role: GatewayRole::Admin,
+            branch_id: "control-plane",
+            engine: EngineKind::Postgres,
+            raw_sql: &format!(
+                "GATEWAY_REVOKE killed={killed} all={} agent={:?} token={:?} tunnel={:?}",
+                payload.all, payload.agent_id, payload.token_id, payload.tunnel_id
+            ),
+            tables_touched: &[],
+            columns_masked: &[],
+            rows_returned: killed as u64,
+            outcome: EnforcementOutcome::Allow,
+            latency_us: 0,
+        });
+    Ok(Json(serde_json::json!({
+        "revoked": true,
+        "actor": actor,
+        "active_connections_killed": killed,
+        "emergency_paused": gw.pipeline().conn_tracker.is_emergency_paused(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct HitlResolvePayload {
+    note: Option<String>,
+}
+
+/// `GET /v1/gateway/approvals` — lists pending HITL approval requests.
+pub(crate) async fn list_hitl_approvals(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let gw = state.gateway()?;
+    let pending = gw.pipeline().hitl.list(true, 100)?;
+    Ok(Json(serde_json::json!({ "approvals": pending })))
+}
+
+/// `POST /v1/gateway/approvals/{id}/approve` — approves a held HITL request (human/admin only, no self-approval).
+pub(crate) async fn approve_hitl_request(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<HitlResolvePayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    require_human_operator(&headers)?;
+    let gw = state.gateway()?;
+    // Always use verified authenticated human operator identity (never client-supplied spoofable `decided_by`).
+    let actor = state.actor_label(&headers);
+    let res = gw
+        .pipeline()
+        .hitl
+        .approve(&id, &actor, payload.note.as_deref())?;
+    let _ = gw
+        .pipeline()
+        .audit
+        .record_query(&bw_gateway::AuditQueryInput {
+            trace_id: &format!("hitl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            agent_id: &actor,
+            role: GatewayRole::Admin,
+            branch_id: "hitl",
+            engine: EngineKind::Postgres,
+            raw_sql: &format!("HITL_APPROVE id={id} approved_by={actor}"),
+            tables_touched: &[],
+            columns_masked: &[],
+            rows_returned: 0,
+            outcome: EnforcementOutcome::Allow,
+            latency_us: 0,
+        });
+    Ok(Json(
+        serde_json::json!({ "resolution": res, "approved_by": actor }),
+    ))
+}
+
+/// `POST /v1/gateway/approvals/{id}/reject` — rejects a held HITL request (human/admin only).
+pub(crate) async fn reject_hitl_request(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<HitlResolvePayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    require_human_operator(&headers)?;
+    let gw = state.gateway()?;
+    let actor = state.actor_label(&headers);
+    let res = gw
+        .pipeline()
+        .hitl
+        .reject(&id, &actor, payload.note.as_deref())?;
+    let _ = gw
+        .pipeline()
+        .audit
+        .record_query(&bw_gateway::AuditQueryInput {
+            trace_id: &format!("hitl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            agent_id: &actor,
+            role: GatewayRole::Admin,
+            branch_id: "hitl",
+            engine: EngineKind::Postgres,
+            raw_sql: &format!("HITL_REJECT id={id} rejected_by={actor}"),
+            tables_touched: &[],
+            columns_masked: &[],
+            rows_returned: 0,
+            outcome: EnforcementOutcome::Deny,
+            latency_us: 0,
+        });
+    Ok(Json(
+        serde_json::json!({ "resolution": res, "rejected_by": actor }),
+    ))
+}
+
+/// `GET /v1/gateway/audit/risk-report` — generates an Observe-mode risk report from audit history.
+pub(crate) async fn audit_risk_report(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let gw = state.gateway()?;
+    let report = gw.pipeline().audit.generate_risk_report()?;
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
+}
+
+/// `GET /v1/gateway/audit/verify` — verifies the cryptographic SHA-256 + Ed25519 audit hash chain.
+pub(crate) async fn audit_verify_chain(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let gw = state.gateway()?;
+    let report = gw.pipeline().audit.verify_chain()?;
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DbaExplainPayload {
+    #[serde(default = "default_pg_engine")]
+    pub engine: String,
+    pub plan: String,
+}
+
+fn default_pg_engine() -> String {
+    "postgres".into()
+}
+
+/// `POST /v1/gateway/dba/explain` — analyzes an EXPLAIN JSON/text plan for blast-radius & rewrites.
+pub(crate) async fn dba_explain(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<DbaExplainPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let engine = match payload.engine.trim().to_ascii_lowercase().as_str() {
+        "mysql" | "mariadb" => bw_migrate::explain::ExplainEngine::Mysql,
+        "clickhouse" => bw_migrate::explain::ExplainEngine::Clickhouse,
+        "duckdb" => bw_migrate::explain::ExplainEngine::Duckdb,
+        "mongodb" | "mongo" => bw_migrate::explain::ExplainEngine::Mongodb,
+        "bigquery" | "bq" => bw_migrate::explain::ExplainEngine::BigQuery,
+        _ => bw_migrate::explain::ExplainEngine::Postgres,
+    };
+    let analysis = bw_migrate::explain::analyze_explain(engine, &payload.plan);
+    Ok(Json(
+        serde_json::to_value(analysis).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DbaLintLocksPayload {
+    pub sql: String,
+    #[serde(default)]
+    pub emit_down: bool,
+}
+
+/// `POST /v1/gateway/dba/lint-locks` — AST-backed zero-downtime migration lock linter.
+pub(crate) async fn dba_lint_locks(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<DbaLintLocksPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let findings = bw_migrate::lock_linter::lint_migration_locks(&payload.sql);
+    let down = payload
+        .emit_down
+        .then(|| bw_migrate::lock_linter::generate_down_migration(&payload.sql));
+    Ok(Json(serde_json::json!({
+        "findings": findings,
+        "down_migration": down,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DbaSchemaDiscoverPayload {
+    pub tables: Vec<bw_migrate::schema_ops::TableSchema>,
+    pub query: String,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+}
+
+fn default_top_k() -> usize {
+    10
+}
+
+/// `POST /v1/gateway/dba/schema-discover` — top-K progressive schema discovery + shard folding.
+pub(crate) async fn dba_schema_discover(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<DbaSchemaDiscoverPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let relevant = bw_migrate::hyperscale::discover_relevant_tables(
+        &payload.tables,
+        &payload.query,
+        payload.top_k.clamp(1, 50),
+    );
+    let names: Vec<String> = payload.tables.iter().map(|t| t.name.clone()).collect();
+    let folded = bw_migrate::hyperscale::fold_sharded_tables(&names);
+    Ok(Json(serde_json::json!({
+        "relevant_tables": relevant,
+        "folded_patterns": folded,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DbaVerifyLedgerPayload {
+    pub entries: Vec<bw_migrate::perf_verify::LedgerEntry>,
+}
+
+/// `POST /v1/gateway/dba/verify-ledger` — checks double-entry ledger balance & idempotency invariants.
+pub(crate) async fn dba_verify_ledger(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(payload): Json<DbaVerifyLedgerPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let report = bw_migrate::perf_verify::verify_ledger_invariants(&payload.entries);
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
+}
+
+/// `GET /v1/gateway/engines` — lists all engines in `AdvancedEngineRegistry` with honest `proxy_status`.
+pub(crate) async fn list_advanced_engines(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.check_auth(&headers)?;
+    let reg = bw_gateway::engines::AdvancedEngineRegistry::with_all_builtins();
+    let engines = reg.list_engines(None, None);
+    Ok(Json(
+        serde_json::json!({ "engines": engines, "count": engines.len() }),
+    ))
+}
+
+/// `POST /v1/gateway/sync/mesh-peers` — authenticates NetBird or Headscale peer-identity
+/// webhooks (HMAC-SHA256 via `X-Backwrite-Signature` / `X-Hub-Signature-256` when
+/// `BACKWRITE_MESH_WEBHOOK_SECRET` is configured, or standard daemon auth) and syncs
+/// each peer into `GatewayPolicyEngine` (`AgentAclPolicy`) with immediate revocation for
+/// offline/disconnected peers.
+pub(crate) async fn sync_mesh_peers(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(secret) = state.mesh_webhook_secret() {
+        let sig = headers
+            .get("x-backwrite-signature")
+            .or_else(|| headers.get("x-hub-signature-256"))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !bw_connectivity::tunnels::verify_mesh_webhook_hmac(secret, &body, sig) {
+            return Err(ApiError::Unauthorized(
+                "invalid mesh peer webhook HMAC signature".to_string(),
+            ));
+        }
+    } else {
+        state.check_auth(&headers)?;
+    }
+
+    let webhook: bw_connectivity::tunnels::MeshPeerWebhook = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid mesh peer webhook JSON: {e}")))?;
+    let deltas = bw_connectivity::tunnels::translate_mesh_webhook(&webhook);
+
+    let gw = state.gateway()?;
+    let pipe = gw.pipeline();
+    let mut upserted = 0usize;
+    let mut revoked = 0usize;
+    let mut skipped_stale = 0usize;
+
+    for delta in &deltas {
+        if delta.active {
+            let acl = bw_gateway::acl::AgentAclPolicy {
+                agent_id: delta.agent_id.clone(),
+                policy_version: delta.policy_version,
+                mode: bw_gateway::acl::PolicyMode::Enforce,
+                default_deny_unlisted: !delta.allowed_schemas.is_empty(),
+                schemas: bw_gateway::acl::AllowDenyGlob {
+                    allowed: delta.allowed_schemas.clone(),
+                    denied: Vec::new(),
+                },
+                tables: bw_gateway::acl::ActionScopedAllowDeny {
+                    read_allowed: Vec::new(),
+                    write_allowed: Vec::new(),
+                    ddl_allowed: Vec::new(),
+                    denied: delta.blocked_tables.clone(),
+                },
+                collections: bw_gateway::acl::ActionScopedAllowDeny::default(),
+                columns: bw_gateway::acl::ColumnAclPolicy::default(),
+                block_select_star_on_restricted: true,
+            };
+            match pipe.policy.upsert_agent_acl(acl) {
+                Ok(_) => upserted += 1,
+                Err(_) => skipped_stale += 1,
+            }
+        } else {
+            let _ = pipe.policy.remove_agent_policy(&delta.agent_id);
+            let _ = pipe.conn_tracker.revoke_agent(&delta.agent_id);
+            revoked += 1;
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "synced": deltas.len(),
+        "upserted": upserted,
+        "revoked": revoked,
+        "skipped_stale": skipped_stale,
+        "peers": deltas,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

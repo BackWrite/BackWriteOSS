@@ -14,6 +14,7 @@ members = [
     "crates/bw-daemon",
     "crates/bw-cli",
     "crates/bw-connectivity",
+    "crates/bw-sdk",
     "xtask",
 ]
 resolver = "2"

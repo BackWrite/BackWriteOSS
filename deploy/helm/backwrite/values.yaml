@@ -1,0 +1,28 @@
+replicaCount: 2
+image:
+  repository: ghcr.io/backwrite/backwrite
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 7432
+
+gateway:
+  deploymentMode: observe
+  requireTls: true
+
+networkPolicy:
+  enabled: true
+  allowedIngressNamespaces:
+    - ai-agents
+
+prometheus:
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+
+vaultCsi:
+  enabled: false
+  provider: vault
+  secretObjects: []
