@@ -1842,6 +1842,251 @@ fn sqlite_like_select(trimmed: &str) -> bool {
         || upper.starts_with("DESC")
 }
 
+fn parse_sqlite_quote_output(output: &str) -> CowResult<Vec<Vec<String>>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = output.chars().peekable();
+    let decode = |value: &str| -> String {
+        if value.starts_with('\'') && value.ends_with('\'') {
+            value[1..value.len() - 1].replace("''", "'")
+        } else if (value.starts_with("x'") || value.starts_with("X'")) && value.ends_with('\'') {
+            format!("0x{}", value[2..value.len() - 1].to_ascii_lowercase())
+        } else if value.contains(['.', 'e', 'E']) {
+            value
+                .parse::<f64>()
+                .map(|number| number.to_string())
+                .unwrap_or_else(|_| value.to_string())
+        } else {
+            value.to_string()
+        }
+    };
+    while let Some(character) = chars.next() {
+        if character == '\'' {
+            field.push(character);
+            if quoted && chars.peek() == Some(&'\'') {
+                field.push(chars.next().unwrap());
+            } else {
+                quoted = !quoted;
+            }
+        } else if !quoted && (character == ',' || character == '\n') {
+            row.push(decode(&field));
+            field.clear();
+            if character == '\n' {
+                rows.push(std::mem::take(&mut row));
+            }
+        } else if !quoted && character == '\r' {
+            continue;
+        } else {
+            field.push(character);
+        }
+    }
+    if quoted {
+        return Err(CowError::InvalidConfig(
+            "invalid quoted SQLite result".into(),
+        ));
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(decode(&field));
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+async fn exec_sqlite_branch(
+    bw_home: &Path,
+    rec: &BranchRecord,
+    sql: &str,
+) -> CowResult<SqlExecResult> {
+    if sql.starts_with('.') {
+        return Err(CowError::InvalidConfig(
+            "SQLite shell commands are not SQL".into(),
+        ));
+    }
+    let binary = cached_client_binary(bw_home, "sqlite", &rec.version, &["sqlite3"])?;
+    let database = Path::new(&rec.data_dir).join("main.sqlite");
+    let statements = bw_gateway::split_sql_statements(sql)
+        .map_err(|error| CowError::InvalidConfig(error.to_string()))?;
+    if statements.len() != 1 {
+        return Err(CowError::InvalidConfig(
+            "execute one SQLite statement at a time".into(),
+        ));
+    }
+    let sql = statements[0].trim().trim_end_matches(';').trim();
+    let view = format!("__backwrite_result_{}", uuid::Uuid::new_v4().simple());
+    // Prepare a native temporary view without evaluating the data query. Wrapping
+    // it in parentheses prevents a second statement from entering this probe.
+    let view_sql = format!("CREATE TEMP VIEW \"{view}\" AS SELECT * FROM (\n{sql}\n);");
+    let metadata = tokio::process::Command::new(&binary)
+        .args(["-batch", "-bail", "-safe", "-json", "-init"])
+        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .arg("--")
+        .arg(&database)
+        .arg(format!("{view_sql} PRAGMA table_info(\"{view}\");"))
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| CowError::io("prepare native SQLite query", error))?;
+    if metadata.status.success() {
+        let fields: Vec<serde_json::Value> =
+            serde_json::from_slice(&metadata.stdout).map_err(|error| {
+                CowError::InvalidConfig(format!("invalid native SQLite columns: {error}"))
+            })?;
+        let columns: Vec<String> = fields
+            .iter()
+            .map(|field| {
+                field["name"].as_str().map(str::to_owned).ok_or_else(|| {
+                    CowError::InvalidConfig("missing native SQLite column name".into())
+                })
+            })
+            .collect::<CowResult<_>>()?;
+        if columns.is_empty() {
+            return Err(CowError::InvalidConfig(
+                "native SQLite query has no columns".into(),
+            ));
+        }
+        // Shell display modes truncate embedded NUL text. Transport every cell as
+        // its native SQLite type plus hex bytes instead, including blobs and text.
+        let cells = columns
+            .iter()
+            .map(|column| {
+                let column = format!("\"{}\"", column.replace('"', "\"\""));
+                format!("json_array(typeof({column}),CASE typeof({column}) WHEN 'real' THEN hex(printf('%!.17g',{column})) ELSE hex({column}) END)")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let output = tokio::process::Command::new(&binary)
+            .args(["-batch", "-bail", "-safe", "-noheader", "-init"])
+            .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .arg("--")
+            .arg(&database)
+            .arg(format!(
+                "{view_sql} WITH \"{view}_values\" AS MATERIALIZED (SELECT * FROM \"{view}\") SELECT json_group_array(json_array({cells})) FROM \"{view}_values\";"
+            ))
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|error| CowError::io("execute native SQLite query", error))?;
+        if !output.status.success() {
+            return Err(CowError::io(
+                "execute native SQLite query",
+                std::io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+            ));
+        }
+        let encoded: Vec<Vec<[String; 2]>> =
+            serde_json::from_slice(&output.stdout).map_err(|error| {
+                CowError::InvalidConfig(format!("invalid native SQLite rows: {error}"))
+            })?;
+        let rows = encoded
+            .into_iter()
+            .map(|row| {
+                if row.len() != columns.len() {
+                    return Err(CowError::InvalidConfig(
+                        "inconsistent native SQLite columns".into(),
+                    ));
+                }
+                row.into_iter()
+                    .map(|[kind, value]| {
+                        let bytes = hex::decode(&value).map_err(|_| {
+                            CowError::InvalidConfig("invalid native SQLite cell encoding".into())
+                        })?;
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        match kind.as_str() {
+                            "null" => Ok("NULL".into()),
+                            "blob" => Ok(format!("0x{}", value.to_ascii_lowercase())),
+                            "text" | "integer" => Ok(text),
+                            "real" => text
+                                .parse::<f64>()
+                                .map(|number| number.to_string())
+                                .map_err(|_| {
+                                    CowError::InvalidConfig(
+                                        "invalid native SQLite real value".into(),
+                                    )
+                                }),
+                            _ => Err(CowError::InvalidConfig(
+                                "invalid native SQLite cell type".into(),
+                            )),
+                        }
+                    })
+                    .collect::<CowResult<Vec<_>>>()
+            })
+            .collect::<CowResult<Vec<_>>>()?;
+        return Ok(SqlExecResult {
+            columns,
+            rows,
+            rows_affected: 0,
+        });
+    }
+    // Safe mode prevents the shell's extra file/extension functions from expanding
+    // the SQL API's authority. Never execute a user's .sqliterc initialization file.
+    let output = tokio::process::Command::new(binary)
+        .args([
+            "-batch", "-bail", "-safe", "-quote", "-header", "-escape", "off", "-init",
+        ])
+        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .arg("--")
+        .arg(&database)
+        .arg(format!(
+            "{sql}\n; SELECT changes() AS __backwrite_rows_changed;"
+        ))
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| CowError::io("execute pinned SQLite runtime", error))?;
+    if !output.status.success() {
+        return Err(CowError::io(
+            "execute pinned SQLite statement",
+            std::io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| CowError::InvalidConfig("SQLite output is not UTF-8".into()))?;
+    let mut table = parse_sqlite_quote_output(&stdout)?;
+    let changes = table
+        .pop()
+        .ok_or_else(|| CowError::InvalidConfig("missing SQLite change count".into()))?;
+    let marker = table
+        .pop()
+        .ok_or_else(|| CowError::InvalidConfig("missing SQLite change marker".into()))?;
+    if marker != ["__backwrite_rows_changed"] || changes.len() != 1 {
+        return Err(CowError::InvalidConfig(
+            "invalid SQLite change count".into(),
+        ));
+    }
+    let rows_affected = changes[0]
+        .parse::<u64>()
+        .map_err(|_| CowError::InvalidConfig("invalid SQLite change count".into()))?;
+    let columns = if table.is_empty() {
+        // Empty results have no shell header. Reflection never executes the query;
+        // actual statement execution above always uses the selected native runtime.
+        rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|connection| {
+                connection.prepare(sql).ok().map(|statement| {
+                    statement
+                        .column_names()
+                        .iter()
+                        .map(|name| name.to_string())
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        table.remove(0)
+    };
+    if table.iter().any(|row| row.len() != columns.len()) {
+        return Err(CowError::InvalidConfig(
+            "inconsistent SQLite result columns".into(),
+        ));
+    }
+    Ok(SqlExecResult {
+        columns,
+        rows: table,
+        rows_affected,
+    })
+}
+
 async fn exec_duckdb_branch(
     bw_home: &Path,
     rec: &BranchRecord,
@@ -1977,62 +2222,7 @@ pub async fn exec_branch_sql(
     }
     let trimmed = sql.trim();
     match rec.engine {
-        bw_engine::catalog::EngineKind::Sqlite => {
-            let db_path = Path::new(&rec.data_dir).join("main.sqlite");
-            let conn = rusqlite::Connection::open(&db_path)
-                .map_err(|e| CowError::metadata(format!("open {}", db_path.display()), e))?;
-            let upper = trimmed.to_ascii_uppercase();
-            if upper.starts_with("SELECT")
-                || upper.starts_with("PRAGMA")
-                || upper.starts_with("WITH")
-                || upper.starts_with("EXPLAIN")
-            {
-                let mut stmt = conn
-                    .prepare(trimmed)
-                    .map_err(|e| CowError::metadata("prepare sqlite query", e))?;
-                let col_count = stmt.column_count();
-                let columns: Vec<String> = (0..col_count)
-                    .map(|i| stmt.column_name(i).unwrap_or("?").to_string())
-                    .collect();
-                let mut rows_out = Vec::new();
-                let mut rows = stmt
-                    .query([])
-                    .map_err(|e| CowError::metadata("execute sqlite query", e))?;
-                while let Some(r) = rows
-                    .next()
-                    .map_err(|e| CowError::metadata("read sqlite row", e))?
-                {
-                    let mut vals = Vec::with_capacity(col_count);
-                    for i in 0..col_count {
-                        let s = match r.get_ref(i).map_err(|e| CowError::metadata("read col", e))? {
-                            rusqlite::types::ValueRef::Null => "NULL".to_string(),
-                            rusqlite::types::ValueRef::Integer(v) => v.to_string(),
-                            rusqlite::types::ValueRef::Real(v) => v.to_string(),
-                            rusqlite::types::ValueRef::Text(b) => {
-                                String::from_utf8_lossy(b).into_owned()
-                            }
-                            rusqlite::types::ValueRef::Blob(b) => format!("0x{}", hex::encode(b)),
-                        };
-                        vals.push(s);
-                    }
-                    rows_out.push(vals);
-                }
-                Ok(SqlExecResult {
-                    columns,
-                    rows: rows_out,
-                    rows_affected: 0,
-                })
-            } else {
-                let changed = conn
-                    .execute(trimmed, [])
-                    .map_err(|e| CowError::metadata("execute sqlite statement", e))?;
-                Ok(SqlExecResult {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    rows_affected: u64::try_from(changed).unwrap_or(0),
-                })
-            }
-        }
+        bw_engine::catalog::EngineKind::Sqlite => exec_sqlite_branch(bw_home, &rec, trimmed).await,
         bw_engine::catalog::EngineKind::Postgres => {
             let dsn = format!(
                 "host=127.0.0.1 port={} user=postgres dbname=postgres connect_timeout=3",

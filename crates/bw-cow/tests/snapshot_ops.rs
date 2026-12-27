@@ -2,6 +2,8 @@
 
 //! Real-file tests for snapshot pin, unpin, clone and diff on SQLite.
 
+mod common;
+
 use bw_cow::{CowManager, CreateBranchOptions};
 use bw_engine::catalog::EngineKind;
 use bw_engine::drivers::{InstanceConfig, InstancePaths};
@@ -11,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn seed_sqlite(bw_home: &Path, name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    common::seed_sqlite_runtime(bw_home, "3.55", "3.55.0");
     let paths = InstancePaths::for_instance(bw_home, name);
     let cfg = InstanceConfig::new(
         name.to_string(),

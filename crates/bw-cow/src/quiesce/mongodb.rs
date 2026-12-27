@@ -3,7 +3,7 @@
 //! MongoDB (`8.3` / `8.0` / `7.0`) Copy-on-Write quiesce and rebinding driver.
 //!
 //! Brackets live WiredTiger `dbPath` clones with `db.fsyncLock()` / `db.fsyncUnlock()`
-//! via the cached `mongosh` client binary, strips `mongod.lock` & `WiredTiger.lock`,
+//! via native MongoDB commands, strips `mongod.lock` & `WiredTiger.lock`,
 //! and rebinds `mongod.conf`.
 
 use crate::error::{CowError, CowResult};
@@ -169,89 +169,162 @@ pub async fn replay_oplog_reconstruct(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::path::PathBuf;
+    use std::process::{Child, Stdio};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
-    fn build_op_msg_reply(response_to: i32, lock_count: i32) -> Vec<u8> {
-        let mut doc_body = Vec::new();
-        // BSON int32 "ok" = 1
-        doc_body.push(0x10);
-        doc_body.extend_from_slice(b"ok\0");
-        doc_body.extend_from_slice(&1i32.to_le_bytes());
-        // BSON int32 "lockCount" = lock_count
-        doc_body.push(0x10);
-        doc_body.extend_from_slice(b"lockCount\0");
-        doc_body.extend_from_slice(&lock_count.to_le_bytes());
-        doc_body.push(0x00);
+    struct RunningMongo(Child);
 
-        let mut doc = Vec::with_capacity(4 + doc_body.len());
-        doc.extend_from_slice(&((4 + doc_body.len()) as i32).to_le_bytes());
-        doc.extend_from_slice(&doc_body);
+    impl Drop for RunningMongo {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
-        let msg_len = (16 + 4 + 1 + doc.len()) as i32;
-        let mut msg = Vec::with_capacity(msg_len as usize);
-        msg.extend_from_slice(&msg_len.to_le_bytes());
-        msg.extend_from_slice(&99i32.to_le_bytes());
-        msg.extend_from_slice(&response_to.to_le_bytes());
-        msg.extend_from_slice(&2013i32.to_le_bytes());
-        msg.extend_from_slice(&0u32.to_le_bytes());
-        msg.push(0u8);
-        msg.extend_from_slice(&doc);
-        msg
+    // Encode requests to the real server; no synthetic server responses are used.
+    fn document(fields: Vec<(u8, &str, Vec<u8>)>) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (kind, name, value) in fields {
+            body.push(kind);
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&value);
+        }
+        body.push(0);
+        let mut result = ((body.len() + 4) as i32).to_le_bytes().to_vec();
+        result.extend_from_slice(&body);
+        result
+    }
+
+    fn bson_string(value: &str) -> Vec<u8> {
+        let mut result = ((value.len() + 1) as i32).to_le_bytes().to_vec();
+        result.extend_from_slice(value.as_bytes());
+        result.push(0);
+        result
+    }
+
+    async fn send_insert(port: u16, id: i32) -> TcpStream {
+        let doc = document(vec![(0x10, "_id", id.to_le_bytes().to_vec())]);
+        let docs = document(vec![(0x03, "0", doc)]);
+        let command = document(vec![
+            (0x02, "insert", bson_string("fenced_writes")),
+            (0x04, "documents", docs),
+            (0x02, "$db", bson_string("quiesce_test")),
+        ]);
+        let mut message = ((21 + command.len()) as i32).to_le_bytes().to_vec();
+        message.extend_from_slice(&id.to_le_bytes());
+        message.extend_from_slice(&0i32.to_le_bytes());
+        message.extend_from_slice(&2013i32.to_le_bytes());
+        message.extend_from_slice(&[0; 5]);
+        message.extend_from_slice(&command);
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect real mongod");
+        stream.write_all(&message).await.expect("send real insert");
+        stream
+    }
+
+    async fn assert_inserted(mut stream: TcpStream, id: i32) {
+        let mut header = [0u8; 16];
+        stream
+            .read_exact(&mut header)
+            .await
+            .expect("read insert response header");
+        let length = i32::from_le_bytes(header[0..4].try_into().unwrap());
+        assert!(
+            (21..=1024 * 1024).contains(&length),
+            "bounded OP_MSG response"
+        );
+        assert_eq!(i32::from_le_bytes(header[8..12].try_into().unwrap()), id);
+        assert_eq!(i32::from_le_bytes(header[12..16].try_into().unwrap()), 2013);
+        let mut body = vec![0; length as usize - 16];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("read real insert result");
+        let mut ok = b"\x01ok\0".to_vec();
+        ok.extend_from_slice(&1f64.to_le_bytes());
+        assert!(
+            body.windows(ok.len()).any(|window| window == ok),
+            "server must acknowledge command success"
+        );
+        assert!(
+            body.windows(7).any(|window| window == b"\x10n\0\x01\0\0\0"),
+            "server must acknowledge exactly one inserted document"
+        );
     }
 
     #[tokio::test]
     async fn mongodb_live_fsynclock_and_fsyncunlock_execute_cleanly() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_bg = Arc::clone(&seen);
-
-        let _accept_task = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let mut hdr = [0u8; 16];
-                if sock.read_exact(&mut hdr).await.is_err() {
-                    continue;
-                }
-                let total_len = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                let request_id = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-                if total_len <= 16 {
-                    continue;
-                }
-                let mut body = vec![0u8; total_len - 16];
-                if sock.read_exact(&mut body).await.is_err() {
-                    continue;
-                }
-                let is_unlock = body.windows(11).any(|w| w == b"fsyncUnlock");
-                let lock_count = if is_unlock {
-                    seen_bg.lock().unwrap().push("fsyncUnlock".into());
-                    0
-                } else {
-                    seen_bg.lock().unwrap().push("fsyncLock".into());
-                    1
-                };
-                let reply = build_op_msg_reply(request_id, lock_count);
-                let _ = sock.write_all(&reply).await;
-            }
-        });
-
+        let mongod = std::env::var_os("BACKWRITE_TEST_MONGOD")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("mongod{}", std::env::consts::EXE_SUFFIX)));
         let tmp = tempfile::tempdir().expect("tempdir");
-        let src_dir = tmp.path().join("instances/app/branches/main");
-        fs::create_dir_all(&src_dir).expect("mkdir src");
-
-        let drv = MongodbQuiesceDriver;
-        let session = drv.acquire(&src_dir, port, 2_000).await.expect("acquire");
-        assert!(session.executed_live);
-        let receipt = drv
-            .release(session, &src_dir, 2_000)
+        let source = tmp.path().join("data");
+        fs::create_dir(&source).expect("create disposable dbPath");
+        let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
-            .expect("release");
-        assert!(receipt.executed_live);
-        let calls = seen.lock().unwrap().clone();
-        assert_eq!(
-            calls,
-            vec!["fsyncLock".to_string(), "fsyncUnlock".to_string()]
+            .expect("reserve port");
+        let port = listener.local_addr().expect("local port").port();
+        drop(listener);
+        let log = tmp.path().join("mongod.log");
+        let child = std::process::Command::new(&mongod)
+            .arg("--dbpath").arg(&source)
+            .arg("--port").arg(port.to_string())
+            .args(["--bind_ip", "127.0.0.1", "--nounixsocket", "--wiredTigerCacheSizeGB", "0.25"])
+            .arg("--logpath").arg(&log)
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().expect("real mongod is required: put it on PATH or set BACKWRITE_TEST_MONGOD to a verified cached executable");
+        let mut server = RunningMongo(child);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                assert!(
+                    server.0.try_wait().expect("poll mongod").is_none(),
+                    "real mongod exited: {}",
+                    fs::read_to_string(&log).unwrap_or_default()
+                );
+                if tcp_reachable(port).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("real mongod readiness");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert_inserted(send_insert(port, 1).await, 1).await;
+        })
+        .await
+        .expect("initial real write");
+
+        let driver = MongodbQuiesceDriver;
+        let session = driver
+            .acquire(&source, port, 5_000)
+            .await
+            .expect("real fsyncLock");
+        assert!(session.executed_live);
+        let stream = send_insert(port, 2).await;
+        let mut write = Box::pin(assert_inserted(stream, 2));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut write)
+                .await
+                .is_err(),
+            "writes must remain fenced before release"
         );
+        let receipt = driver
+            .release(session, &source, 5_000)
+            .await
+            .expect("real fsyncUnlock");
+        assert!(receipt.executed_live);
+        tokio::time::timeout(Duration::from_secs(10), write)
+            .await
+            .expect("blocked write completes after unlock");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert_inserted(send_insert(port, 3).await, 3).await;
+        })
+        .await
+        .expect("subsequent writes remain usable");
     }
 }

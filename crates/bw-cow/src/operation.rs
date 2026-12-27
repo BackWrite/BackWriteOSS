@@ -10,9 +10,29 @@ use std::{
 
 #[derive(Clone)]
 pub(crate) struct OperationLock {
-    _file: Arc<File>,
+    _file: Arc<OperationFile>,
     _maintenance: bw_engine::maintenance::AccessGuard,
 }
+struct OperationFile {
+    file: File,
+}
+
+impl Drop for OperationFile {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: this is the last owning operation guard and `file` is still
+            // valid. Explicit unlock prevents transient fork/dup descriptors from
+            // retaining a completed operation's flock until they close or exec.
+            // Auxiliary operations retain their own Arc guard until they finish.
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 impl OperationLock {
     pub(crate) fn keep_alive(&self) -> Self {
         self.clone()
@@ -92,7 +112,7 @@ fn acquire(home: &Path, instance: &str, branch: &str, shared: bool) -> CowResult
         "branch operation locking is unsupported on this target".into(),
     ));
     Ok(OperationLock {
-        _file: Arc::new(file),
+        _file: Arc::new(OperationFile { file }),
         _maintenance: access,
     })
 }
@@ -123,6 +143,19 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> CowResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn completed_operation_unlocks_even_with_an_inherited_descriptor() {
+        let home = tempfile::tempdir().unwrap();
+        let guard = lock(home.path(), "db", "work").unwrap();
+        // dup(), like fork(), retains the same open file description. This
+        // descriptor is not an operation guard and must not extend ownership.
+        let inherited = guard._file.file.try_clone().unwrap();
+        drop(guard);
+        assert!(lock(home.path(), "db", "work").is_ok());
+        drop(inherited);
+    }
+
     #[test]
     fn operation_lock_is_exclusive_and_owned_until_last_guard_drops() {
         let home = tempfile::tempdir().unwrap();

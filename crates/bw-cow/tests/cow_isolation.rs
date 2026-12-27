@@ -9,6 +9,8 @@
 //! - Multiplayer `claim` / conflict rejection / `handoff` / `release`
 //! - `backwrite.toml` quota enforcement, idle `sweep`, and `prune`
 
+mod common;
+
 use bw_cow::branch::format_branch_tree;
 use bw_cow::{
     BranchState, CowAction, CowError, CowManager, CreateBranchOptions, PolicyRole, PruneOptions,
@@ -80,6 +82,7 @@ async fn unauthenticated_live_postgres_is_not_copied() -> Result<(), Box<dyn std
 }
 
 fn seed_sqlite_instance(bw_home: &Path, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    common::seed_sqlite_runtime(bw_home, "3.55", "3.55.0");
     let paths = InstancePaths::for_instance(bw_home, name);
     let cfg = InstanceConfig::new(
         name.to_string(),

@@ -2,6 +2,8 @@
 
 //! `restore_point_in_time` on real files and on a server-engine record.
 
+mod common;
+
 use bw_cow::{BranchRecord, BranchState, CowManager, CreateBranchOptions, PitrTarget};
 use bw_engine::catalog::EngineKind;
 use bw_engine::drivers::{InstanceConfig, InstancePaths};
@@ -12,6 +14,7 @@ use std::fs;
 use std::path::Path;
 
 fn seed_sqlite(home: &Path, name: &str) {
+    common::seed_sqlite_runtime(home, "3.55", "3.55.0");
     let paths = InstancePaths::for_instance(home, name);
     let cfg = InstanceConfig::new(
         name.to_string(),

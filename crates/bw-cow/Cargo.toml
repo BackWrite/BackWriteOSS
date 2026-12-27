@@ -8,6 +8,7 @@ description = "Copy-on-Write database branching, 8-engine quiesce adapters, 4-mo
 [dependencies]
 tempfile.workspace = true
 async-trait = { workspace = true }
+bw-connectivity = { path = "../bw-connectivity" }
 bw-engine = { path = "../bw-engine" }
 bw-gateway = { path = "../bw-gateway" }
 bw-trust = { path = "../bw-trust" }

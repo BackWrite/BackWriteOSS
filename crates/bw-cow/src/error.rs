@@ -58,6 +58,10 @@ pub enum CowError {
     #[error("invalid CoW configuration: {0}")]
     InvalidConfig(String),
 
+    /// Native cloud database branching provider error (Neon, Supabase, RDS/Aurora, Cloud SQL).
+    #[error("cloud branching provider error: {0}")]
+    CloudProvider(String),
+
     /// Branch already exists for this instance.
     #[error("branch '{branch}' already exists on instance '{instance}'")]
     BranchAlreadyExists {
